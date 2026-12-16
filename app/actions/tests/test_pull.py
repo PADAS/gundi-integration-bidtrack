@@ -649,6 +649,35 @@ async def test_a_held_position_is_dropped_once_its_vehicle_moves_on(api, state, 
     assert sorted(cursors(state, integration)) == ["1", "2"]
 
 
+
+def gundi_timeout_with_request(driver):
+    """Gundi timing out on every retry: httpx's error, as send_observations_to_gundi re-raises it, holds the request."""
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/",
+                            json=[{"additional": {"driverName": driver}}])
+    return httpx.ReadTimeout("timed out", request=request)
+
+
+@pytest.mark.asyncio
+async def test_a_gundi_timeout_puts_no_observation_data_in_the_failure_event(api, state, sent, warnings,
+                                                                             integration, mocker):
+    from app.services import action_runner
+    driver = "Jane Driver"
+    api.add(101, NOW - MINUTE, driverName=driver, driverId="D-77")
+    sent.side_effect = gundi_timeout_with_request(driver)
+    publish = mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    with pytest.raises(httpx.ReadTimeout) as raised:
+        await pull(integration)
+    error = raised.value
+    assert is_retryable_failure(error)  # still a connection problem, retried
+    try:
+        raise error
+    except httpx.ReadTimeout as e:
+        response = await action_runner._handle_error(e, str(integration.id), "pull_observations")
+    published = str([call.kwargs or call.args for call in publish.call_args_list])
+    for text in (response.body.decode(), published):
+        assert driver not in text and "D-77" not in text
+
+
 def gundi_error_with_request(status, driver):
     """A GundiAPIError as gundi-client-v2 raises it: chained from httpx's error, which holds the request (the
     observations) and Gundi's answer quoting them."""

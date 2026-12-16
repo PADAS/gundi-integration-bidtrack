@@ -592,7 +592,7 @@ class _ObservationsPuller:
                                     "the vehicle cursors")
         except _SendTimeUp:
             complete = False
-        except GundiAPIError as e:
+        except (GundiAPIError, httpx.HTTPError) as e:
             raise _without_observations(e) from None
         finally:
             # A held position whose vehicle has since moved on is dropped.
@@ -682,11 +682,19 @@ class _ObservationsPuller:
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
 
 
-def _without_observations(error: GundiAPIError) -> GundiAPIError:
-    """Gundi's error with its status only. The template puts a failed request's body (the observations, driver names
-    included) and the error text (Gundi's answer, which may quote them) in the portal's Logs tab; the status alone
-    decides the retry."""
-    return GundiAPIError(status_code=error.status_code)
+def _without_observations(error: Exception) -> Exception:
+    """A failed send's error without the request. The template puts a failed request's body (the observations, driver
+    names included) and the error text in the portal's Logs tab. Gundi's answer may quote the observations, so it is
+    kept to its status; a timeout or connection error keeps its type and message, which name no data. Either way the
+    retry verdict is unchanged."""
+    if isinstance(error, GundiAPIError):
+        return GundiAPIError(status_code=error.status_code)
+    if isinstance(error, httpx.HTTPStatusError):
+        return GundiAPIError(status_code=error.response.status_code)
+    try:
+        return type(error)(str(error))
+    except Exception:
+        return httpx.TransportError(str(error))
 
 
 def _label(vehicle_id: str, name: str) -> str:

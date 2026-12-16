@@ -33,8 +33,8 @@ The schedule must stay `*/10`: `RUN_EVERY_SECONDS` in `handlers.py` assumes it, 
 4. Sends observations to Gundi in batches of 200, saving each vehicle's cursor after each batch.
 
 Every observation carries v1's fields in `additional`, including `driverName` and `driverId` (a team decision).
-When a Gundi send fails, the error is re-raised with its status only, so observation data never reaches the portal's
-Logs tab.
+When a Gundi send fails, the error is re-raised without the request (a Gundi answer with its status only, a timeout
+or connection error with its type and message), so observation data never reaches the portal's Logs tab.
 
 ## Errors and the Logs tab
 
