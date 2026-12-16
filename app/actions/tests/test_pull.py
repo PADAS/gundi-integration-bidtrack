@@ -1,7 +1,6 @@
 """Tests for the Pull Observations action.
 
-Scenarios follow cdip-integrations/bidtrack/bidtrack_v2_migration.feature. The fake Bidtrack API (fake_bidtrack.py)
-serves vehicles the way the API probe of 2026-12-16 saw them.
+The fake Bidtrack API (fake_bidtrack.py) serves vehicles the way a probe of the live API saw them on 2026-12-16.
 """
 import logging
 import traceback
@@ -242,7 +241,7 @@ async def test_a_repeated_vehicle_id_sends_its_newest_position_once(api, state, 
     assert result["dropped"]["at_or_before"] == 1
 
 
-# Future times (plan.md section 0)
+# Future times
 
 @pytest.mark.asyncio
 async def test_a_date_in_the_future_is_skipped_and_doesnt_block_the_vehicle(api, state, sent, warnings, integration):
@@ -333,7 +332,7 @@ async def test_vehicle_cursors_that_cant_be_read_are_ignored(api, state, sent, w
     assert sent_vehicles(sent) == ["101"]
 
 
-# Bad vehicles are skipped, the rest is sent (plan.md section 2)
+# Bad vehicles are skipped, the rest is sent
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("fields, counted", [
@@ -460,7 +459,7 @@ async def test_a_long_list_of_vehicles_is_cut_in_the_warning(api, state, sent, w
 
 @pytest.mark.asyncio
 async def test_a_run_that_can_read_no_vehicle_fails_rather_than_succeeding(api, state, sent, warnings, integration):
-    """Druid (GUNDI-6060): a run that can read nothing reported success. Here, a changed date format, say."""
+    """A run that can read nothing must not report success. Here, a changed date format, say."""
     for n in (101, 102, 103):
         api.add(n, "16/12/2026 10:00:00")
     with pytest.raises(IntegrationBadResponseError, match="listed 3 vehicles and v2 couldn't read any") as error:
@@ -489,7 +488,7 @@ async def test_some_vehicles_unreadable_is_a_warning_not_a_failure(api, state, s
 
 @pytest.mark.asyncio
 async def test_at_most_two_warning_rows_a_run_without_refusals(api, state, sent, warnings, integration):
-    """40 vehicles, 15 of them malformed (bidtrack_v2_migration.feature)."""
+    """40 vehicles, 15 of them malformed."""
     for n in range(40):
         api.add(1000 + n, NOW - MINUTE)
     for n in range(5):
@@ -503,7 +502,7 @@ async def test_at_most_two_warning_rows_a_run_without_refusals(api, state, sent,
     assert warnings.call_count == 2
 
 
-# Gundi refusing observations: split, skip the refused one (plan.md section 3)
+# Gundi refusing observations: split, skip the refused one
 
 @pytest.mark.asyncio
 async def test_an_observation_gundi_refuses_is_skipped_and_the_rest_sent(api, state, sent, warnings, integration):
@@ -725,7 +724,7 @@ async def test_a_send_cut_off_by_time_keeps_what_was_answered(api, state, sent, 
     assert sorted(sent_vehicles(sent)[2:]) == ["1", "2", "3"]
 
 
-# The token (plan.md section 0)
+# The token
 
 @pytest.mark.asyncio
 async def test_login_uses_the_password_grant_and_the_list_the_bearer_token(api, state, sent, warnings, integration):
@@ -860,7 +859,7 @@ async def test_no_repeat_after_a_re_login_past_the_deadline(api, state, sent, wa
     assert len(api.vehicle_requests) == 2
 
 
-# Pauses: HTTP 429 and a refused login (plan.md section 0)
+# Pauses: HTTP 429 and a refused login
 
 @pytest.mark.asyncio
 async def test_a_rate_limited_connection_waits_before_calling_bidtrack_again(api, state, sent, warnings,
@@ -941,7 +940,7 @@ async def test_a_damaged_or_ended_pause_doesnt_stop_the_run(api, state, sent, wa
     assert "skipped" not in result and len(api.vehicle_requests) == 1
 
 
-# Failures that stop the run, and how Pub/Sub treats them (plan.md section 0, "Errors vs warnings")
+# Failures that stop the run, and how Pub/Sub treats them
 
 @pytest.mark.asyncio
 async def test_unreachable_is_retried_then_a_retryable_connection_error(api, state, sent, warnings, integration):

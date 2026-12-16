@@ -1,10 +1,8 @@
 """Bidtrack actions: check the credentials, and pull each vehicle's latest position into Gundi.
 
-Built to cdip-integrations/bidtrack/plan.md and bidtrack_v2_migration.feature.
-
 A run makes one data request: Bidtrack's `api/vehicles`, which lists every vehicle on the account with its latest
 position. Each vehicle keeps the time of its last position Gundi has answered, so a position is sent once, not on
-every run as in v1 (plan.md section 0, "Unchanged positions aren't sent again").
+every run as in v1.
 """
 import asyncio
 import functools
@@ -87,7 +85,7 @@ TOKEN_ACTION_ID = "bidtrack_token"
 TOKEN_MAX_AGE_SECONDS = 24 * 3600
 TOKEN_EXPIRY_MARGIN_SECONDS = 60
 
-# After HTTP 429, no run calls Bidtrack for this long (plan.md section 0, "Rate limits"). A refused login doesn't
+# After HTTP 429, no run calls Bidtrack for this long. A refused login doesn't
 # pause: its run ends with a final status, so it isn't redelivered, and the password is tried once per scheduled run.
 # A pause would also keep skipping runs after someone fixed the password.
 PAUSE_SECONDS = 15 * 60
@@ -123,8 +121,9 @@ RETRY_BUDGET_SECONDS = RETRY_ATTEMPTS * (client.DEFAULT_TIMEOUT.read + client.DE
 
 OBSERVATIONS_BATCH_SIZE = 200
 
-# The activity log (the portal's Logs tab) gets at most two warnings a run (plan.md section 0, "Logging budget"):
-# one for vehicles that couldn't be read, one for vehicles reporting times in the future. Each at most once a day.
+# The activity log (the portal's Logs tab) gets at most three warnings a run: one for vehicles that couldn't be
+# read, one for vehicles reporting times in the future, one for positions Gundi refused. Each at most once a day,
+# so a problem that lasts doesn't flood the tab; the run's result carries the counts every time.
 REPORT_EVERY_SECONDS = 24 * 3600
 REPORT_STATE_TIMEOUT_SECONDS = 5
 REPORT_PUBLISH_TIMEOUT_SECONDS = 10
@@ -134,7 +133,7 @@ REPORT_TIMEOUT_SECONDS = 2 * (2 * REPORT_STATE_TIMEOUT_SECONDS + REPORT_PUBLISH_
 # No batch is sent to Gundi later than this before the runner's limit (MAX_ACTION_EXECUTION_TIME): room for the
 # Gundi retry loop (its timeout plus its longest wait; see app/services/gundi.py), the end-of-run report, and the
 # cursor saves. The runner's clock starts before the handler does (the activity logger first publishes the run's
-# start, which may take up to its 20 s timeout), so that much more is kept in hand. As Wells Fargo.
+# start, which may take up to its 20 s timeout), so that much more is kept in hand.
 ACTION_START_ALLOWANCE_SECONDS = 20
 STOP_SENDING_BEFORE_LIMIT_SECONDS = (int(GUNDI_API_RETRY["timeout"] + GUNDI_API_RETRY["wait_max"])
                                      + REPORT_TIMEOUT_SECONDS + ACTION_START_ALLOWANCE_SECONDS + 30)
@@ -155,7 +154,7 @@ RUN_LOCK_RELEASE_SECONDS = 45
 GUNDI_REJECTED_DATA_STATUSES = frozenset({400, 413, 422})
 GUNDI_SPLIT_REQUESTS_PER_RUN = 50
 
-# Why a position is not sent, as counted in the run's result (bidtrack_v2_migration.feature).
+# Why a position is not sent, as counted in the run's result.
 UNCHANGED, AT_OR_BEFORE, IN_THE_FUTURE, ZERO_POSITION, OUT_OF_RANGE = (
     "unchanged", "at_or_before", "in_the_future", "zero_position", "out_of_range")
 
@@ -176,7 +175,7 @@ def _warn_short_limit(limit: float, kept: float):
 
 
 def _deadlines(started_at: float) -> Tuple[float, float]:
-    """When a run stops starting Bidtrack calls, and when it stops sending to Gundi. As Wells Fargo's."""
+    """When a run stops starting Bidtrack calls, and when it stops sending to Gundi."""
     limit = settings.MAX_ACTION_EXECUTION_TIME
     scale = min(1.0, limit / 2 / STOP_CALLING_BEFORE_LIMIT_SECONDS)
     if scale < 1:
@@ -203,7 +202,7 @@ def _endpoint(endpoint: Optional[str]) -> str:
     if "@" in endpoint:
         # A user name or password (user:pass@host): the credentials go in the Username and Password fields.
         # Checked on the whole text, first: urlparse misses them when the password holds "#", "/" or "?", and an
-        # API root has no other use for "@" (as Wells Fargo). The message doesn't repeat them.
+        # API root has no other use for "@". The message doesn't repeat them.
         raise IntegrationConfigurationError(
             "The Bidtrack API URL must not contain a user name or password: set those in the Username and "
             f"Password fields, and {check}")
@@ -260,8 +259,7 @@ class _TokenRefused(BidtrackError):
 
 # Pub/Sub redelivers a run that fails with a retryable error (retry_policies.py); a bad response is final only with
 # a 4xx status. An answer that will repeat (a refused login, a refused new token, an unreadable response) is given
-# 400, so it isn't repeated, with a login each time, 5 times a tick; the next tick tries again anyway (plan.md
-# section 0, "Errors vs warnings").
+# 400, so it isn't repeated, with a login each time, 5 times a tick; the next tick tries again anyway.
 FINAL_STATUS = 400
 
 
@@ -477,7 +475,7 @@ def _drop_reason(vehicle: Vehicle, cursor: Optional[int], now_ms: int) -> Option
 
 def _observation(vehicle: Vehicle, subject_type: str) -> dict:
     """A vehicle's position as a Gundi observation, laid out as v1 sent it, with the subject type v1 got from its
-    device-group settings (plan.md section 0, "Subject type")."""
+    device-group settings."""
     return {
         "source": vehicle.id,
         "source_name": vehicle.name,

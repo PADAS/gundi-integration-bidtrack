@@ -59,7 +59,7 @@ class AuthenticateConfig(AuthActionConfiguration, ExecutableActionMixin):
 
 
 # v1 got a subject type from Gundi v1's device-group settings, filled in by routing; v2 routing doesn't, so without
-# one EarthRanger makes new subjects rangers. Bidtrack tracks vehicles. (As Wells Fargo, iTrackLive and Gestfrota.)
+# one EarthRanger makes new subjects rangers. Bidtrack tracks vehicles.
 DEFAULT_SUBJECT_TYPE = "truck"
 SUBJECT_TYPE_MAX_LENGTH = 40  # EarthRanger's SubjectSubType.value; a longer one fails at EarthRanger, not in the form
 

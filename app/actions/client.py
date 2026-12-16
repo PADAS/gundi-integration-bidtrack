@@ -1,7 +1,6 @@
 """Client for the Bidtrack REST integration API.
 
-What the API does, from the Gundi v1 connector (cdip-integrations/bidtrack) and a read-only probe of the live API
-(cdip-integrations/bidtrack/plan.md, "Probe results", 2026-12-16):
+What the API does, from the Gundi v1 connector and a read-only probe of the live API (2026-12-16):
 
 - Log in with OAuth 2's password grant: `POST {api root}token`, form `grant_type=password&username&password`. The
   answer holds `access_token` and `expires_in` (86399 s), and also `userName`, `companyId`, `companyName` and a

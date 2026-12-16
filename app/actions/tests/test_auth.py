@@ -244,7 +244,7 @@ async def test_an_unusable_connection_url_is_invalid():
 
 @pytest.mark.asyncio
 async def test_test_connection_ignores_a_pause_and_writes_nothing(mocker):
-    """Someone fixing a wrong password must be able to test it during the 15 min pause (plan.md section 0)."""
+    """Someone fixing a wrong password must be able to test it during the 15 min pause."""
     state = mocker.patch.object(handlers, "state_manager")
     with respx.mock:
         respx.post(TOKEN_URL).mock(return_value=httpx.Response(200, json=GRANTED))
