@@ -63,7 +63,9 @@ state_manager = IntegrationStateManager()
 PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 # State kept under the pull action, each under its own source_id:
 #   VEHICLES_SOURCE_ID        {<vehicleId>: <epoch ms of the vehicle's last position Gundi answered>}
-#   PAUSE_SOURCE_ID           {"until": <epoch s>, "reason": <text>}: no run calls Bidtrack before then
+#   PAUSE_SOURCE_ID           {"until": <epoch s>, "reason": <text>}: no run calls Bidtrack before then (a 429)
+#   HOLD_SOURCE_ID            the same, after a retryable failure: its redeliveries skip until the next tick. Its
+#                             own key, so a hold never replaces a longer rate-limit pause.
 #   RUN_LOCK_SOURCE_ID        held while a pull runs, so a slow run is never overlapped by the next one
 #   HELD_SOURCE_ID            {<vehicleId>: <epoch ms>}: a position Gundi refused once on weak evidence, sent again
 #   UNREADABLE_REPORT_SOURCE_ID / FUTURE_REPORT_SOURCE_ID / REFUSED_REPORT_SOURCE_ID  set for REPORT_EVERY_SECONDS
@@ -71,6 +73,7 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 VEHICLES_SOURCE_ID = "__vehicle_cursors__"
 HELD_SOURCE_ID = "__refused_once__"
 PAUSE_SOURCE_ID = "__pause__"
+HOLD_SOURCE_ID = "__redelivery_hold__"
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 UNREADABLE_REPORT_SOURCE_ID = "__reported__:unreadable"
 FUTURE_REPORT_SOURCE_ID = "__reported__:in_the_future"
@@ -717,10 +720,14 @@ async def _pause(integration_id: str, error: BidtrackError) -> _Paused:
 
 async def _pull_observations(integration_id: str, credentials: Credentials, config: PullObservationsConfig,
                              deadline: float, send_by: float) -> dict:
-    pause = await _saved_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, PAUSE_SOURCE_ID)
-    paused_until = _paused_until(pause, _now())
-    if paused_until is not None:
+    saved = {source_id: await _saved_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id)
+             for source_id in (PAUSE_SOURCE_ID, HOLD_SOURCE_ID)}
+    now = _now()
+    active = [(until, pause) for until, pause in ((_paused_until(pause, now), pause) for pause in saved.values())
+              if until is not None]
+    if active:
         # The run that hit the problem logged it; a scheduled run, a redelivery or "Run now" ends quietly.
+        paused_until, pause = max(active, key=lambda item: item[0])
         logger.info("Integration %s is paused until %s; skipping this run.", integration_id, _iso(paused_until))
         return {"skipped": f"Paused until {_iso(paused_until)}: {pause.get('reason') or 'see the earlier error'}",
                 "paused_until": _iso(paused_until)}
@@ -736,12 +743,13 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         except BidtrackError as e:
             raise _as_integration_error(e) from e
 
-    if pause:
-        # A run got through, so the pause is over: clear it, so it isn't read again.
-        try:
-            await state_manager.delete_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=PAUSE_SOURCE_ID)
-        except Exception:
-            logger.exception("Could not clear the ended pause (integration %s)", integration_id)
+    for source_id, pause in saved.items():
+        if pause:
+            # A run got through, so the pause is over: clear it, so it isn't read again.
+            try:
+                await state_manager.delete_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=source_id)
+            except Exception:
+                logger.exception("Could not clear the ended pause (integration %s)", integration_id)
 
     saved_cursors = await _saved_state(integration_id, PULL_OBSERVATIONS_ACTION_ID, VEHICLES_SOURCE_ID)
     cursors = _vehicle_cursors(saved_cursors, _now())
@@ -793,7 +801,7 @@ async def _hold_redeliveries(integration_id: str, error: Exception):
               "tries again.")
     try:
         await asyncio.wait_for(_save(integration_id, PULL_OBSERVATIONS_ACTION_ID, {"until": until, "reason": reason},
-                                     PAUSE_SOURCE_ID, "the redelivery hold"), REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS)
+                                     HOLD_SOURCE_ID, "the redelivery hold"), REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS)
     except Exception:
         logger.exception("Could not save the redelivery hold (integration %s)", integration_id)
 
