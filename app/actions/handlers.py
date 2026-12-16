@@ -97,7 +97,10 @@ PAUSE_SECONDS = 15 * 60
 # row a tick during an outage, which cdip marks UNHEALTHY within 30 minutes. The hold ends a minute before the next
 # tick even when the run failed late, so that tick isn't skipped too.
 REDELIVERY_HOLD_SECONDS = 5 * 60
-RUN_EVERY_SECONDS = 10 * 60  # the "*/10" schedule below: ticks on the clock's multiples of 10 minutes
+# The "*/10" schedule of action_pull_observations (ticks on the clock's multiples of 10 minutes), which is also the
+# schedule to register in Gundi (`python -m app.register --schedule "pull_observations:*/10 * * * *"`). A test ties
+# this to the decorator; change both together.
+RUN_EVERY_SECONDS = 10 * 60
 HOLD_ENDS_BEFORE_NEXT_RUN_SECONDS = 60
 REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS = 10
 # Lists in the Logs tab and the service log are cut to this many entries, with a count of the rest.
@@ -139,8 +142,9 @@ STOP_SENDING_BEFORE_LIMIT_SECONDS = (int(GUNDI_API_RETRY["timeout"] + GUNDI_API_
 # retry budget, so well before the limit.
 STOP_CALLING_BEFORE_LIMIT_SECONDS = STOP_SENDING_BEFORE_LIMIT_SECONDS + 30
 # The lock outlives the runner's limit, after which the runner cancels the run, so a live run's lock never expires
-# and a run never releases a lock a later run has taken.
-RUN_LOCK_TTL_MARGIN_SECONDS = 60
+# and a run never releases a lock a later run has taken. It expires before the next tick (540 + 30 < 600 s), so a run
+# whose instance was killed, and never released it, doesn't make the next scheduled run skip.
+RUN_LOCK_TTL_MARGIN_SECONDS = 30
 # Time left for releasing the lock: the Redis retries of the delete wait about 30 s in all.
 RUN_LOCK_RELEASE_SECONDS = 45
 

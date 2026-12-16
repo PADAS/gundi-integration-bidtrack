@@ -1129,6 +1129,7 @@ async def test_the_lock_outlives_the_runners_limit(api, state, sent, warnings, i
     api.on_vehicles = look
     await pull(integration)
     assert seen["ttl"] > handlers.settings.MAX_ACTION_EXECUTION_TIME
+    assert seen["ttl"] < handlers.RUN_EVERY_SECONDS  # a killed run's lock is gone by the next tick
 
 
 @pytest.mark.asyncio
@@ -1208,3 +1209,9 @@ def test_type_description_defaults_to_the_portal_text():
     from app import settings
 
     assert settings.INTEGRATION_TYPE_DESCRIPTION == "Vehicle movements from Bidtrack fleet tracking."
+
+
+def test_the_interval_the_holds_assume_is_the_actions_schedule():
+    schedule = handlers.action_pull_observations.crontab_schedule
+    every = f"*/{handlers.RUN_EVERY_SECONDS // 60}"
+    assert (schedule.minute, schedule.hour, schedule.day_of_month) == (every, "*", "*")
