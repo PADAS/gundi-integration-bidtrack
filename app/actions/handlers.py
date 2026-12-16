@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 import pydantic
 import stamina
+from gundi_client_v2.errors import GundiAPIError
 from gundi_core.events import LogLevel
 from gundi_core.schemas.v2 import Integration
 
@@ -548,9 +549,9 @@ class _ObservationsPuller:
                     answered = list(accepted)
                     if refused and self.sent:
                         self.rejected += len(refused)
-                        logger.warning("Gundi refused the positions of %s; skipped (%s; integration %s)",
+                        logger.warning("Gundi refused the positions of %s; skipped (HTTP %s; integration %s)",
                                        _listed([_label(vehicle.id, vehicle.name) for vehicle in refused]),
-                                       self.refusal, self.integration_id)
+                                       source_status_code(self.refusal), self.integration_id)
                         answered += refused
                     if answered:
                         for vehicle in answered:
@@ -560,6 +561,8 @@ class _ObservationsPuller:
                                     "the vehicle cursors")
         except _SendTimeUp:
             complete = False
+        except GundiAPIError as e:
+            raise _without_observations(e) from None
         return complete
 
     def new_vehicles(self, vehicles: List[Vehicle], cursors: Dict[str, int], now: float) -> List[Vehicle]:
@@ -632,6 +635,13 @@ class _ObservationsPuller:
                 vehicles=_listed(sorted(_label(vehicle_id, name) for vehicle_id, name in self.future_vehicles.items())),
                 action="Check these vehicles' tracker clocks with Bidtrack.",
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
+
+
+def _without_observations(error: GundiAPIError) -> GundiAPIError:
+    """Gundi's error with its status only. The template puts a failed request's body (the observations, driver names
+    included) and the error text (Gundi's answer, which may quote them) in the portal's Logs tab; the status alone
+    decides the retry."""
+    return GundiAPIError(status_code=error.status_code)
 
 
 def _label(vehicle_id: str, name: str) -> str:

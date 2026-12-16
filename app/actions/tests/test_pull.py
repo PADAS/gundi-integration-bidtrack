@@ -578,6 +578,44 @@ async def test_a_refused_position_is_skipped_when_an_earlier_batch_was_accepted(
     assert sorted(cursors(state, integration)) == ["1", "2"]
 
 
+def gundi_error_with_request(status, driver):
+    """A GundiAPIError as gundi-client-v2 raises it: chained from httpx's error, which holds the request (the
+    observations) and Gundi's answer quoting them."""
+    request = httpx.Request("POST", "https://gundi.example.test/v2/observations/",
+                            json=[{"additional": {"driverName": driver}}])
+    response = httpx.Response(status, request=request, text=f'{{"detail": "bad observation for {driver}"}}')
+    try:
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as cause:
+            raise GundiAPIError(status_code=status, detail=response.text) from cause
+    except GundiAPIError as error:
+        return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status, retryable", [(422, False), (503, True)])
+async def test_a_failed_send_puts_no_observation_data_in_the_failure_event(api, state, sent, warnings, integration,
+                                                                         mocker, status, retryable):
+    from app.services import action_runner
+    driver = "Jane Driver"
+    api.add(101, NOW - MINUTE, driverName=driver, driverId="D-77")
+    sent.side_effect = gundi_error_with_request(status, driver)
+    publish = mocker.patch.object(action_runner, "publish_event", AsyncMock())
+    with pytest.raises(GundiAPIError) as raised:
+        await pull(integration)
+    error = raised.value
+    assert error.status_code == status and is_retryable_failure(error) is retryable  # the retry verdict is kept
+    try:
+        raise error
+    except GundiAPIError as e:
+        response = await action_runner._handle_error(e, str(integration.id), "pull_observations")
+    published = str([call.kwargs or call.args for call in publish.call_args_list])
+    for text in (response.body.decode(), published, str(error), "".join(traceback.format_exception(
+            type(error), error, error.__traceback__))):
+        assert driver not in text and "D-77" not in text
+
+
 @pytest.mark.asyncio
 async def test_a_gundi_outage_moves_no_cursor_and_ends_the_run(api, state, sent, warnings, integration):
     api.add(101, NOW - MINUTE)
