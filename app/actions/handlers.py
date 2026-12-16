@@ -86,8 +86,11 @@ PAUSE_SECONDS = 15 * 60
 # After a failure Pub/Sub redelivers (Bidtrack or Gundi unreachable, a 5xx), its redeliveries are skipped for this
 # long: each would fail the same way and add an ERROR row to the Logs tab, up to 5 a tick (the subscription's
 # max_delivery_attempts). Shorter than the schedule's 10 minutes, so the next scheduled run tries again: one ERROR
-# row a tick during an outage, which cdip marks UNHEALTHY within 30 minutes.
+# row a tick during an outage, which cdip marks UNHEALTHY within 30 minutes. The hold ends a minute before the next
+# tick even when the run failed late, so that tick isn't skipped too.
 REDELIVERY_HOLD_SECONDS = 5 * 60
+RUN_EVERY_SECONDS = 10 * 60  # the "*/10" schedule below: ticks on the clock's multiples of 10 minutes
+HOLD_ENDS_BEFORE_NEXT_RUN_SECONDS = 60
 REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS = 10
 # Lists in the Logs tab and the service log are cut to this many entries, with a count of the rest.
 LISTED_AT_MOST = 50
@@ -728,8 +731,13 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
 
 
 async def _hold_redeliveries(integration_id: str, error: Exception):
-    """Skip the failed run's redeliveries for REDELIVERY_HOLD_SECONDS; the next scheduled run tries again."""
-    until = _now() + REDELIVERY_HOLD_SECONDS
+    """Skip the failed run's redeliveries for REDELIVERY_HOLD_SECONDS, ending before the next scheduled run, which
+    tries again."""
+    now = _now()
+    next_run = (now // RUN_EVERY_SECONDS + 1) * RUN_EVERY_SECONDS
+    until = min(now + REDELIVERY_HOLD_SECONDS, next_run - HOLD_ENDS_BEFORE_NEXT_RUN_SECONDS)
+    if until <= now:
+        return  # failed just before the next run: holding would skip it
     reason = (f"{str(error)[:client.SAMPLE_LENGTH]} The failed run's redeliveries are skipped; the next scheduled run "
               "tries again.")
     try:

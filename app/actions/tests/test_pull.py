@@ -921,6 +921,32 @@ async def test_an_outages_redeliveries_are_skipped_until_the_next_tick(api, stat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_after, held_until", [
+    (60, NOW + 6 * MINUTE),  # early: the full 5 minutes
+    (400, NOW + 9 * MINUTE),  # late: ends a minute before the next tick, not at 11:40
+    (9.5 * MINUTE, None),  # just before the next tick: no hold
+])
+async def test_a_late_failure_doesnt_skip_the_next_scheduled_run(api, state, sent, warnings, integration,
+                                                               failed_after, held_until):
+    api.now = NOW + failed_after
+    await handlers._hold_redeliveries(str(integration.id), IntegrationConnectionError("Bidtrack couldn't be reached"))
+    hold = state.get(integration, handlers.PAUSE_SOURCE_ID)
+    assert (hold["until"] if hold else None) == held_until
+    api.add(101, NOW - MINUTE)
+    api.now = NOW + 10 * MINUTE  # the next scheduled run
+    result = await pull(integration)
+    assert "skipped" not in result and sent_vehicles(sent)[-1] == "101"
+
+
+@pytest.mark.asyncio
+async def test_a_redelivery_failing_between_ticks_holds_only_until_the_next_tick(api, state, sent, warnings,
+                                                                                integration):
+    api.now = NOW + 7 * MINUTE
+    await handlers._hold_redeliveries(str(integration.id), IntegrationConnectionError("Bidtrack couldn't be reached"))
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID)["until"] == NOW + 9 * MINUTE
+
+
+@pytest.mark.asyncio
 async def test_a_final_failure_holds_nothing(api, state, sent, warnings, integration):
     """Not redelivered anyway; the next run (or "Run now" after a fix) goes ahead."""
     api.vehicle_answers = [httpx.Response(200, text="<html>")]
