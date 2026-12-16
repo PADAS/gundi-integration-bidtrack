@@ -409,6 +409,46 @@ async def test_a_warning_that_cant_be_published_is_reported_next_run(api, state,
 
 
 @pytest.mark.asyncio
+async def test_a_warning_is_marked_reported_only_after_it_is_published(api, state, sent, warnings, integration):
+    """A run cut off mid-publish (crash, cancel) mustn't silence the warning for a day."""
+    import asyncio
+    api.add(101, NOW - MINUTE)
+    api.add(102, None)  # unreadable
+    marked_while_publishing = []
+
+    async def cut_off(**kwargs):
+        marked_while_publishing.append(state.get(integration, handlers.UNREADABLE_REPORT_SOURCE_ID))
+        raise asyncio.CancelledError
+    warnings.side_effect = cut_off
+    with pytest.raises(asyncio.CancelledError):
+        await pull(integration)
+    assert marked_while_publishing == [None]
+    assert state.get(integration, handlers.UNREADABLE_REPORT_SOURCE_ID) is None
+    warnings.side_effect = None
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert titles(warnings)[-1].startswith("Bidtrack sent 1 vehicle")
+    assert state.get(integration, handlers.UNREADABLE_REPORT_SOURCE_ID) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_warning_whose_mark_cant_be_saved_is_still_published(api, state, sent, warnings, integration,
+                                                                     mocker):
+    api.add(101, NOW - MINUTE)
+    api.add(102, None)  # unreadable
+    set_if_absent = state.set_if_absent
+
+    async def no_report_marks(integration_id, action_id, *, ttl_seconds, source_id="no-source"):
+        if source_id.startswith("__reported__"):
+            raise RuntimeError("redis down")
+        return await set_if_absent(integration_id, action_id, ttl_seconds=ttl_seconds, source_id=source_id)
+    mocker.patch.object(state, "set_if_absent", no_report_marks)
+    result = await pull(integration)
+    assert titles(warnings) == ["Bidtrack sent 1 vehicle v2 couldn't read; they were skipped, and the rest was sent"]
+    assert result["observations_sent"] == 1
+
+
+@pytest.mark.asyncio
 async def test_a_long_list_of_vehicles_is_cut_in_the_warning(api, state, sent, warnings, integration):
     for n in range(60):
         api.add(1000 + n, NOW + DAY)

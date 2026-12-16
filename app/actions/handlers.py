@@ -63,7 +63,7 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 #   VEHICLES_SOURCE_ID        {<vehicleId>: <epoch ms of the vehicle's last position Gundi answered>}
 #   PAUSE_SOURCE_ID           {"until": <epoch s>, "reason": <text>}: no run calls Bidtrack before then
 #   RUN_LOCK_SOURCE_ID        held while a pull runs, so a slow run is never overlapped by the next one
-#   UNREADABLE_REPORT_SOURCE_ID / FUTURE_REPORT_SOURCE_ID  set for REPORT_EVERY_SECONDS once reported
+#   UNREADABLE_REPORT_SOURCE_ID / FUTURE_REPORT_SOURCE_ID  set for REPORT_EVERY_SECONDS once published
 VEHICLES_SOURCE_ID = "__vehicle_cursors__"
 PAUSE_SOURCE_ID = "__pause__"
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
@@ -564,33 +564,34 @@ class _ObservationsPuller:
     # Reporting: at most two warnings a run, each at most once a day
 
     async def _due(self, source_id: str) -> bool:
-        """Whether a report is due, marking it reported for REPORT_EVERY_SECONDS. Reported if Redis fails."""
+        """Whether a report is due: not published in the last REPORT_EVERY_SECONDS. Reported if Redis fails."""
         try:
-            return await asyncio.wait_for(state_manager.set_if_absent(
-                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, ttl_seconds=REPORT_EVERY_SECONDS,
-                source_id=source_id), REPORT_STATE_TIMEOUT_SECONDS)
+            return not await asyncio.wait_for(state_manager.get_state(
+                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=source_id), REPORT_STATE_TIMEOUT_SECONDS)
         except Exception:
             logger.exception("Could not check when this was last reported (integration %s); reporting it.",
                              self.integration_id)
             return True
 
     async def _warn(self, source_id: str, title: str, **data):
-        """Publish a warning that `_due` marked as reported; if it can't be published, unmark it, so the next run
-        reports it rather than staying silent for REPORT_EVERY_SECONDS."""
+        """Publish a warning, then mark it reported for REPORT_EVERY_SECONDS. A warning that isn't published stays
+        unmarked, so the next run reports it rather than staying silent for a day."""
         logger.warning("%s (integration %s)", title, self.integration_id)
         try:
             await asyncio.wait_for(log_action_activity(
                 integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID, title=title,
                 level=LogLevel.WARNING, data=data or None), REPORT_PUBLISH_TIMEOUT_SECONDS)
-            return
         except Exception:
             # The warning is in the log above; failing to publish it must not fail the run.
             logger.exception("Could not publish a warning to the activity log (integration %s)", self.integration_id)
+            return
         try:
-            await asyncio.wait_for(state_manager.delete_state(
-                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=source_id), REPORT_STATE_TIMEOUT_SECONDS)
+            await asyncio.wait_for(state_manager.set_if_absent(
+                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, ttl_seconds=REPORT_EVERY_SECONDS,
+                source_id=source_id), REPORT_STATE_TIMEOUT_SECONDS)
         except Exception:
-            logger.exception("Could not unmark an unpublished warning (integration %s)", self.integration_id)
+            # At worst the warning is published once more next run.
+            logger.exception("Could not mark a warning as reported (integration %s)", self.integration_id)
 
     async def report(self, vehicles: VehicleList):
         unreadable = vehicles.unreadable + vehicles.no_id
