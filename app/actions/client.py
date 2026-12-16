@@ -177,6 +177,8 @@ def parse_time(value: Any) -> Optional[datetime]:
             break
     if len(offset) == 5 and offset[1:].isdigit():  # +0200: Python 3.10's fromisoformat takes only +02:00
         offset = f"{offset[:3]}:{offset[3:]}"
+    elif len(offset) == 3 and offset[1:].isdigit():  # +02, as ISO 8601 allows
+        offset = f"{offset}:00"
     head, _, fraction = head.partition(".")
     if fraction and not fraction.isdigit():
         return None
