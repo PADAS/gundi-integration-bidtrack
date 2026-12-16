@@ -55,7 +55,7 @@ class BidtrackConnectionError(BidtrackError):
         self.what = what
         self.error_type = error_type  # the httpx error's name only: the error itself holds the request
         self.invalid_url = invalid_url  # the API root can't be sent to at all
-        super().__init__(f"Could not reach Bidtrack for the {what} request: {error_type}")
+        super().__init__(f"Bidtrack couldn't be reached for the {what} request ({error_type})")
 
 
 class BidtrackRequestRejected(BidtrackError):

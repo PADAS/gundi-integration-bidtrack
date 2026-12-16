@@ -300,7 +300,7 @@ async def test_vehicles_reporting_future_times_are_warned_about_once_a_day(api, 
     await pull(integration)
     assert titles(warnings) == ["1 vehicle can't be pulled: they report times in the future, and their positions "
                                 "are skipped until their clocks are fixed"]
-    assert warnings.call_args.kwargs["data"]["vehicles"] == ["101"]
+    assert warnings.call_args.kwargs["data"]["vehicles"] == "CA101 (101)"  # its registration, with its id
     api.now = NOW + 10 * MINUTE
     await pull(integration)
     assert warnings.call_count == 1
@@ -406,6 +406,40 @@ async def test_a_warning_that_cant_be_published_is_reported_next_run(api, state,
     api.now = NOW + 10 * MINUTE
     await pull(integration)
     assert len(calls) == 3 and calls[2].startswith("Bidtrack sent 1 vehicle")
+
+
+@pytest.mark.asyncio
+async def test_a_long_list_of_vehicles_is_cut_in_the_warning(api, state, sent, warnings, integration):
+    for n in range(60):
+        api.add(1000 + n, NOW + DAY)
+    await pull(integration)
+    listed = warnings.call_args.kwargs["data"]["vehicles"]
+    assert listed.endswith(" and 10 more") and listed.count("(") == 50
+    assert titles(warnings)[0].startswith("60 vehicles can't be pulled")
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_can_read_no_vehicle_fails_rather_than_succeeding(api, state, sent, warnings, integration):
+    """Druid (GUNDI-6060): a run that can read nothing reported success. Here, a changed date format, say."""
+    for n in (101, 102, 103):
+        api.add(n, "16/12/2026 10:00:00")
+    with pytest.raises(IntegrationBadResponseError, match="listed 3 vehicles and v2 couldn't read any") as error:
+        await pull(integration)
+    assert not is_retryable_failure(error.value) and "16/12/2026" in str(error.value)  # the sample says why
+    assert titles(warnings) == ["Bidtrack sent 3 vehicles v2 couldn't read; they were skipped, and the rest was sent"]
+    # Every run fails while it lasts (one ERROR row each, so the connection turns UNHEALTHY), warned once a day.
+    api.now = NOW + 10 * MINUTE
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration)
+    assert warnings.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_some_vehicles_unreadable_is_a_warning_not_a_failure(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    api.add(102, None)
+    result = await pull(integration)
+    assert result["observations_sent"] == 1 and warnings.call_count == 1
 
 
 @pytest.mark.asyncio
@@ -804,6 +838,67 @@ async def test_a_redirect_is_final(api, state, sent, warnings, integration):
     with pytest.raises(IntegrationBadResponseError, match="HTTP 302") as error:
         await pull(integration)
     assert not is_retryable_failure(error.value) and len(api.vehicle_requests) == 1
+
+
+# Redeliveries: one ERROR row a tick during an outage, not one per redelivery
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["bidtrack down", "bidtrack 5xx", "gundi 5xx"])
+async def test_an_outages_redeliveries_are_skipped_until_the_next_tick(api, state, sent, warnings, integration,
+                                                                       failure):
+    api.add(101, NOW - MINUTE)
+    if failure == "bidtrack down":
+        api.vehicle_answers = [httpx.ConnectError("refused")]
+    elif failure == "bidtrack 5xx":
+        api.vehicle_answers = [httpx.Response(503)]
+    else:
+        sent.side_effect = gundi_error(503)
+    with pytest.raises(Exception) as error:
+        await pull(integration)
+    assert is_retryable_failure(error.value)
+    requests = len(api.vehicle_requests)
+
+    # Pub/Sub's redeliveries, minutes apart: skipped without calling Bidtrack, so no ERROR row each.
+    for minutes in (0.2, 1, 3, 4.9):
+        api.now = NOW + minutes * MINUTE
+        result = await pull(integration)
+        assert result["skipped"].startswith("Paused until 2026-12-15T08:05:00Z")
+        assert "the next scheduled run tries again" in result["skipped"]
+    assert len(api.vehicle_requests) == requests
+
+    # The next scheduled run tries again, and sends.
+    api.vehicle_answers = []
+    sent.side_effect = None
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert "skipped" not in result and sent_vehicles(sent)[-1] == "101"
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_final_failure_holds_nothing(api, state, sent, warnings, integration):
+    """Not redelivered anyway; the next run (or "Run now" after a fix) goes ahead."""
+    api.vehicle_answers = [httpx.Response(200, text="<html>")]
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration)
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_keeps_its_15_minute_pause(api, state, sent, warnings, integration):
+    api.vehicle_answers = [httpx.Response(429)]
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID)["until"] == NOW + 15 * MINUTE
+
+
+@pytest.mark.asyncio
+async def test_a_hold_that_cant_be_saved_still_ends_the_run_with_its_error(api, state, sent, warnings, integration,
+                                                                           mocker):
+    mocker.patch.object(state, "set_state", side_effect=ConnectionError("redis down"))
+    api.vehicle_answers = [httpx.ConnectError("refused")]
+    with pytest.raises(IntegrationConnectionError, match="Bidtrack couldn't be reached for the vehicle list"):
+        await pull(integration)
 
 
 # The run lock and the deadline

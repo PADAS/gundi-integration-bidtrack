@@ -34,6 +34,7 @@ from app.services.errors import (
     source_status_code,
 )
 from app.services.gundi import GUNDI_API_RETRY, send_observations_to_gundi
+from app.services.retry_policies import is_retryable_failure
 from app.services.state import IntegrationStateManager
 from app.services.utils import find_config_for_action
 
@@ -81,6 +82,15 @@ TOKEN_EXPIRY_MARGIN_SECONDS = 60
 # pause: its run ends with a final status, so it isn't redelivered, and the password is tried once per scheduled run.
 # A pause would also keep skipping runs after someone fixed the password.
 PAUSE_SECONDS = 15 * 60
+# After a failure Pub/Sub redelivers (Bidtrack or Gundi unreachable, a 5xx), its redeliveries are skipped for this
+# long: each would fail the same way and add an ERROR row to the Logs tab, up to 5 a tick (the subscription's
+# max_delivery_attempts). Shorter than the schedule's 10 minutes, so the next scheduled run tries again: one ERROR
+# row a tick during an outage, which cdip marks UNHEALTHY within 30 minutes.
+REDELIVERY_HOLD_SECONDS = 5 * 60
+REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS = 10
+# Lists in the Logs tab and the service log are cut to this many entries, with a count of the rest.
+LISTED_AT_MOST = 50
+
 # A saved pause ending further ahead than this is damaged, and ignored, so it can't pause the connection for good.
 PAUSE_CLOCK_TOLERANCE_SECONDS = 60
 
@@ -247,7 +257,7 @@ def _as_integration_error(error: BidtrackError) -> IntegrationError:
             return IntegrationConfigurationError(
                 "The Bidtrack API URL can't be used: check the Connection URL in the connection's "
                 "Authentication settings.")
-        return IntegrationConnectionError(f"Bidtrack couldn't be reached: {error}")
+        return IntegrationConnectionError(str(error))
     if isinstance(error, BidtrackRateLimited):
         return IntegrationRateLimitError(str(error), status_code=error.status_code)
     if isinstance(error, BidtrackAuthError):
@@ -461,7 +471,7 @@ class _ObservationsPuller:
         self.refusal: Optional[Exception] = None  # Gundi's last refusal of a single observation
         self.dropped = {reason: 0 for reason in (UNCHANGED, AT_OR_BEFORE, IN_THE_FUTURE, ZERO_POSITION,
                                                  OUT_OF_RANGE)}
-        self.future_vehicles: List[str] = []
+        self.future_vehicles: Dict[str, str] = {}  # id -> name
 
     async def _post(self, chunk: List[Tuple[Vehicle, dict]], accepted: List[Vehicle],
                     refused: List[Vehicle]) -> None:
@@ -517,9 +527,9 @@ class _ObservationsPuller:
                     answered = list(accepted)
                     if refused and self.sent:
                         self.rejected += len(refused)
-                        logger.warning("Gundi refused the positions of vehicles %s; skipped (%s; integration %s)",
-                                       ", ".join(vehicle.id for vehicle in refused), self.refusal,
-                                       self.integration_id)
+                        logger.warning("Gundi refused the positions of %s; skipped (%s; integration %s)",
+                                       _listed([_label(vehicle.id, vehicle.name) for vehicle in refused]),
+                                       self.refusal, self.integration_id)
                         answered += refused
                     if answered:
                         for vehicle in answered:
@@ -537,7 +547,7 @@ class _ObservationsPuller:
         for vehicle in vehicles:
             reason = _drop_reason(vehicle, cursors.get(vehicle.id), now_ms)
             if reason == IN_THE_FUTURE:
-                self.future_vehicles.append(vehicle.id)
+                self.future_vehicles[vehicle.id] = vehicle.name
             if reason:
                 self.dropped[reason] += 1
                 continue
@@ -594,11 +604,22 @@ class _ObservationsPuller:
         if self.future_vehicles and await self._due(FUTURE_REPORT_SOURCE_ID):
             await self._warn(
                 FUTURE_REPORT_SOURCE_ID,
-                f"{_plural(len(set(self.future_vehicles)), 'vehicle')} can't be pulled: they report times in the "
+                f"{_plural(len(self.future_vehicles), 'vehicle')} can't be pulled: they report times in the "
                 "future, and their positions are skipped until their clocks are fixed",
-                vehicles=sorted(set(self.future_vehicles)),
+                vehicles=_listed(sorted(_label(vehicle_id, name) for vehicle_id, name in self.future_vehicles.items())),
                 action="Check these vehicles' tracker clocks with Bidtrack.",
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
+
+
+def _label(vehicle_id: str, name: str) -> str:
+    """A vehicle as people know it, its registration, with the id Gundi uses for it."""
+    return vehicle_id if name == vehicle_id else f"{name} ({vehicle_id})"
+
+
+def _listed(items: List[str]) -> str:
+    """A list cut to LISTED_AT_MOST entries, so one bad day can't make a row or a log line huge."""
+    shown = ", ".join(items[:LISTED_AT_MOST])
+    return shown + (f" and {len(items) - LISTED_AT_MOST} more" if len(items) > LISTED_AT_MOST else "")
 
 
 def _plural(count: int, noun: str) -> str:
@@ -664,6 +685,14 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         except Exception:
             # The report is about the run; it must not fail it, or hide the error that ended it.
             logger.exception("Could not report the skipped vehicles (integration %s)", integration_id)
+    if not vehicles and (vehicles.unreadable or vehicles.no_id):
+        # Not a success with a warning once a day: Bidtrack lists vehicles, and none of them can be sent (a changed
+        # date format, say). One ERROR row a run, so the connection turns UNHEALTHY and someone looks.
+        listed = vehicles.unreadable + vehicles.no_id
+        raise IntegrationBadResponseError(
+            f"Bidtrack listed {_plural(listed, 'vehicle')} and v2 couldn't read any of them, so nothing was sent "
+            f"({vehicles.unreadable} without a readable time or position, {vehicles.no_id} without a vehicleId). "
+            f"Sample: {vehicles.sample or 'none'}", status_code=FINAL_STATUS)
     return {
         "vehicles": len(vehicles) + vehicles.unreadable + vehicles.no_id,
         "observations_sent": puller.sent,
@@ -673,6 +702,18 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         "vehicles_without_id": vehicles.no_id,
         "positions_left_for_next_run": 0 if complete else len(new) - puller.sent - puller.rejected,
     }
+
+
+async def _hold_redeliveries(integration_id: str, error: Exception):
+    """Skip the failed run's redeliveries for REDELIVERY_HOLD_SECONDS; the next scheduled run tries again."""
+    until = _now() + REDELIVERY_HOLD_SECONDS
+    reason = (f"{str(error)[:client.SAMPLE_LENGTH]} The failed run's redeliveries are skipped; the next scheduled run "
+              "tries again.")
+    try:
+        await asyncio.wait_for(_save(integration_id, PULL_OBSERVATIONS_ACTION_ID, {"until": until, "reason": reason},
+                                     PAUSE_SOURCE_ID, "the redelivery hold"), REDELIVERY_HOLD_SAVE_TIMEOUT_SECONDS)
+    except Exception:
+        logger.exception("Could not save the redelivery hold (integration %s)", integration_id)
 
 
 @action_title("Pull Observations")
@@ -693,6 +734,11 @@ async def action_pull_observations(integration: Integration, action_config: Pull
     try:
         deadline, send_by = _deadlines(locked_at)
         return await _pull_observations(integration_id, credentials, action_config, deadline, send_by)
+    except Exception as e:
+        # A rate limit has saved its own, longer pause.
+        if is_retryable_failure(e) and not isinstance(e, IntegrationRateLimitError):
+            await _hold_redeliveries(integration_id, e)
+        raise
     finally:
         try:
             # Only release the lock while it can't expire before the delete is done; past that, a later run may
