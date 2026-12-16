@@ -466,12 +466,17 @@ async def test_a_run_that_can_read_no_vehicle_fails_rather_than_succeeding(api, 
     with pytest.raises(IntegrationBadResponseError, match="listed 3 vehicles and v2 couldn't read any") as error:
         await pull(integration)
     assert not is_retryable_failure(error.value) and "16/12/2026" in str(error.value)  # the sample says why
-    assert titles(warnings) == ["Bidtrack sent 3 vehicles v2 couldn't read; they were skipped, and the rest was sent"]
-    # Every run fails while it lasts (one ERROR row each, so the connection turns UNHEALTHY), warned once a day.
+    assert titles(warnings) == []  # the ERROR row says it all: one row a problem, not a warning too
+    # Every run fails while it lasts (one ERROR row each, so the connection turns UNHEALTHY).
     api.now = NOW + 10 * MINUTE
     with pytest.raises(IntegrationBadResponseError):
         await pull(integration)
-    assert warnings.call_count == 1
+    assert warnings.call_count == 0
+    # Once some vehicles can be read again, the rest are warned about.
+    api.add(104, NOW + 9 * MINUTE)
+    api.now = NOW + 20 * MINUTE
+    await pull(integration)
+    assert titles(warnings) == ["Bidtrack sent 3 vehicles v2 couldn't read; they were skipped, and the rest was sent"]
 
 
 @pytest.mark.asyncio

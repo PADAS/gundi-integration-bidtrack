@@ -611,9 +611,10 @@ class _ObservationsPuller:
             # At worst the warning is published once more next run.
             logger.exception("Could not mark a warning as reported (integration %s)", self.integration_id)
 
-    async def report(self, vehicles: VehicleList):
+    async def report(self, vehicles: VehicleList, failing_unreadable: bool = False):
+        """Warn about skipped vehicles. Not about unreadable ones when the run fails for them (one row a problem)."""
         unreadable = vehicles.unreadable + vehicles.no_id
-        if unreadable and await self._due(UNREADABLE_REPORT_SOURCE_ID):
+        if unreadable and not failing_unreadable and await self._due(UNREADABLE_REPORT_SOURCE_ID):
             await self._warn(
                 UNREADABLE_REPORT_SOURCE_ID,
                 f"Bidtrack sent {_plural(unreadable, 'vehicle')} v2 couldn't read; they were skipped, and the rest "
@@ -695,16 +696,19 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         logger.warning("Ignored %s saved vehicle cursors that aren't times up to now (integration %s)",
                        len(saved_cursors) - len(cursors), integration_id)
     new = puller.new_vehicles(list(vehicles), cursors, _now())
+    # Bidtrack lists vehicles and none can be read: the run fails with one ERROR row below, not a warning too.
+    reads_nothing = not vehicles and bool(vehicles.unreadable or vehicles.no_id)
     complete = False
     try:
         complete = await puller.send(new, cursors)
     finally:
         try:
-            await puller.report(vehicles)  # each step has its own time limit (REPORT_TIMEOUT_SECONDS in all)
+            # each step has its own time limit (REPORT_TIMEOUT_SECONDS in all)
+            await puller.report(vehicles, failing_unreadable=reads_nothing)
         except Exception:
             # The report is about the run; it must not fail it, or hide the error that ended it.
             logger.exception("Could not report the skipped vehicles (integration %s)", integration_id)
-    if not vehicles and (vehicles.unreadable or vehicles.no_id):
+    if reads_nothing:
         # Not a success with a warning once a day: Bidtrack lists vehicles, and none of them can be sent (a changed
         # date format, say). One ERROR row a run, so the connection turns UNHEALTHY and someone looks.
         listed = vehicles.unreadable + vehicles.no_id
