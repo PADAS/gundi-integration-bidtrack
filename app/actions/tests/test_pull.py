@@ -384,6 +384,31 @@ async def test_unreadable_vehicles_are_warned_about_once_a_day(api, state, sent,
 
 
 @pytest.mark.asyncio
+async def test_a_warning_that_cant_be_published_is_reported_next_run(api, state, sent, warnings, integration,
+                                                                     mocker):
+    """A slow first warning doesn't cut off the second, and neither stays silent for a day."""
+    import asyncio
+    mocker.patch.object(handlers, "REPORT_PUBLISH_TIMEOUT_SECONDS", 0.01)
+    api.add(101, NOW - MINUTE)
+    api.add(102, None)  # unreadable
+    api.add(103, NOW + DAY)  # in the future
+    calls = []
+
+    async def publish(**kwargs):
+        calls.append(kwargs["title"])
+        if len(calls) == 1:
+            await asyncio.sleep(1)  # the first warning times out
+    warnings.side_effect = publish
+    await pull(integration)
+    assert [title.split()[1] for title in calls] == ["sent", "vehicle"]  # the second was still published
+    assert state.get(integration, handlers.UNREADABLE_REPORT_SOURCE_ID) is None  # unmarked
+    assert state.get(integration, handlers.FUTURE_REPORT_SOURCE_ID) == 1
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert len(calls) == 3 and calls[2].startswith("Bidtrack sent 1 vehicle")
+
+
+@pytest.mark.asyncio
 async def test_at_most_two_warning_rows_a_run(api, state, sent, warnings, integration):
     """40 vehicles, 15 of them malformed (bidtrack_v2_migration.feature)."""
     for n in range(40):
@@ -583,6 +608,23 @@ async def test_a_damaged_saved_token_isnt_used(api, state, sent, warnings, integ
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["token", handlers.VEHICLES_SOURCE_ID, handlers.PAUSE_SOURCE_ID])
+async def test_saved_state_that_isnt_json_is_ignored_not_fatal(api, state, sent, warnings, integration, mocker,
+                                                              source):
+    import json
+    read = state.get_state
+
+    async def damaged(integration_id, action_id, source_id="no-source"):
+        if source_id == source or (source == "token" and action_id == handlers.TOKEN_ACTION_ID):
+            raise json.JSONDecodeError("Expecting value", "{trunc", 1)
+        return await read(integration_id, action_id, source_id=source_id)
+    mocker.patch.object(state, "get_state", side_effect=damaged)
+    api.add(101, NOW - MINUTE)
+    result = await pull(integration)
+    assert sent_vehicles(sent) == ["101"] and "skipped" not in result
+
+
+@pytest.mark.asyncio
 async def test_an_expired_token_costs_one_login_not_the_run(api, state, sent, warnings, integration):
     """v1 dropped the token and lost the run."""
     api.add(101, NOW - MINUTE)
@@ -654,6 +696,23 @@ async def test_a_rate_limited_connection_waits_before_calling_bidtrack_again(api
     await pull(integration)
     assert len(api.vehicle_requests) == 2
     assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_rate_limit_whose_pause_cant_be_saved_isnt_redelivered(api, state, sent, warnings, integration,
+                                                                       mocker):
+    """Redelivered, the run would call Bidtrack again at once, while it is rate limiting."""
+    save = state.set_state
+
+    async def failing(integration_id, action_id, value, source_id="no-source"):
+        if source_id == handlers.PAUSE_SOURCE_ID:
+            raise ConnectionError("redis down")
+        await save(integration_id, action_id, value, source_id=source_id)
+    mocker.patch.object(state, "set_state", side_effect=failing)
+    api.vehicle_answers = [httpx.Response(429)]
+    with pytest.raises(IntegrationBadResponseError, match="the pause couldn't be saved") as error:
+        await pull(integration)
+    assert not is_retryable_failure(error.value) and "No run calls" not in str(error.value)
 
 
 @pytest.mark.asyncio

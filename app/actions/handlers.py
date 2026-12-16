@@ -101,8 +101,10 @@ OBSERVATIONS_BATCH_SIZE = 200
 # The activity log (the portal's Logs tab) gets at most two warnings a run (plan.md section 0, "Logging budget"):
 # one for vehicles that couldn't be read, one for vehicles reporting times in the future. Each at most once a day.
 REPORT_EVERY_SECONDS = 24 * 3600
-REPORT_TIMEOUT_SECONDS = 20
 REPORT_STATE_TIMEOUT_SECONDS = 5
+REPORT_PUBLISH_TIMEOUT_SECONDS = 10
+# Each warning has its own limits, so a slow first one can't cut off the second after it was marked as reported.
+REPORT_TIMEOUT_SECONDS = 2 * (2 * REPORT_STATE_TIMEOUT_SECONDS + REPORT_PUBLISH_TIMEOUT_SECONDS)
 
 # No batch is sent to Gundi later than this before the runner's limit (MAX_ACTION_EXECUTION_TIME): room for the
 # Gundi retry loop (its timeout plus its longest wait; see app/services/gundi.py), the end-of-run report, and the
@@ -308,8 +310,13 @@ def _is_time(value) -> bool:
 
 
 async def _saved_state(integration_id: str, action_id: str, source_id: str) -> dict:
-    """A saved state; {} if what's saved isn't an object."""
-    value = await state_manager.get_state(integration_id, action_id, source_id=source_id)
+    """A saved state; {} if what's saved isn't an object, or isn't JSON at all (it is then overwritten)."""
+    try:
+        value = await state_manager.get_state(integration_id, action_id, source_id=source_id)
+    except ValueError:  # json.JSONDecodeError: a damaged value would otherwise fail every run
+        logger.warning("Ignored saved state that isn't JSON (%s, %s; integration %s)", action_id, source_id,
+                       integration_id)
+        return {}
     return value if isinstance(value, dict) else {}
 
 
@@ -557,25 +564,36 @@ class _ObservationsPuller:
                              self.integration_id)
             return True
 
-    async def _warn(self, title: str, **data):
+    async def _warn(self, source_id: str, title: str, **data):
+        """Publish a warning that `_due` marked as reported; if it can't be published, unmark it, so the next run
+        reports it rather than staying silent for REPORT_EVERY_SECONDS."""
         logger.warning("%s (integration %s)", title, self.integration_id)
         try:
-            await log_action_activity(integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID,
-                                      title=title, level=LogLevel.WARNING, data=data or None)
+            await asyncio.wait_for(log_action_activity(
+                integration_id=self.integration_id, action_id=PULL_OBSERVATIONS_ACTION_ID, title=title,
+                level=LogLevel.WARNING, data=data or None), REPORT_PUBLISH_TIMEOUT_SECONDS)
+            return
         except Exception:
             # The warning is in the log above; failing to publish it must not fail the run.
             logger.exception("Could not publish a warning to the activity log (integration %s)", self.integration_id)
+        try:
+            await asyncio.wait_for(state_manager.delete_state(
+                self.integration_id, PULL_OBSERVATIONS_ACTION_ID, source_id=source_id), REPORT_STATE_TIMEOUT_SECONDS)
+        except Exception:
+            logger.exception("Could not unmark an unpublished warning (integration %s)", self.integration_id)
 
     async def report(self, vehicles: VehicleList):
         unreadable = vehicles.unreadable + vehicles.no_id
         if unreadable and await self._due(UNREADABLE_REPORT_SOURCE_ID):
             await self._warn(
+                UNREADABLE_REPORT_SOURCE_ID,
                 f"Bidtrack sent {_plural(unreadable, 'vehicle')} v2 couldn't read; they were skipped, and the rest "
                 "was sent",
                 unreadable_positions=vehicles.unreadable, vehicles_without_id=vehicles.no_id,
                 sample=vehicles.sample, reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
         if self.future_vehicles and await self._due(FUTURE_REPORT_SOURCE_ID):
             await self._warn(
+                FUTURE_REPORT_SOURCE_ID,
                 f"{_plural(len(set(self.future_vehicles)), 'vehicle')} can't be pulled: they report times in the "
                 "future, and their positions are skipped until their clocks are fixed",
                 vehicles=sorted(set(self.future_vehicles)),
@@ -590,9 +608,15 @@ def _plural(count: int, noun: str) -> str:
 async def _pause(integration_id: str, error: BidtrackError) -> _Paused:
     """Save a pause, before the run raises, so Pub/Sub's redeliveries of this run find it and end quietly."""
     until = _now() + PAUSE_SECONDS
-    await _save(integration_id, PULL_OBSERVATIONS_ACTION_ID, {"until": until, "reason": str(error)},
-                PAUSE_SOURCE_ID, "the pause")
+    saved = await _save(integration_id, PULL_OBSERVATIONS_ACTION_ID, {"until": until, "reason": str(error)},
+                        PAUSE_SOURCE_ID, "the pause")
     mapped = _as_integration_error(error)
+    if not saved:
+        # Without the pause, Pub/Sub's redeliveries (a rate limit is always retryable) would call Bidtrack again at
+        # once. A final error stops them; the next scheduled run tries again.
+        return _Paused(IntegrationBadResponseError(
+            f"{mapped.message}, and the pause couldn't be saved. Not retried: the next scheduled run calls Bidtrack "
+            "again.", status_code=FINAL_STATUS))
     message = f"{mapped.message}. No run calls Bidtrack until {_iso(until)} ({PAUSE_SECONDS // 60} min)."
     return _Paused(type(mapped)(message, status_code=mapped.status_code))
 
@@ -636,7 +660,7 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         complete = await puller.send(new, cursors)
     finally:
         try:
-            await asyncio.wait_for(puller.report(vehicles), REPORT_TIMEOUT_SECONDS)
+            await puller.report(vehicles)  # each step has its own time limit (REPORT_TIMEOUT_SECONDS in all)
         except Exception:
             # The report is about the run; it must not fail it, or hide the error that ended it.
             logger.exception("Could not report the skipped vehicles (integration %s)", integration_id)
