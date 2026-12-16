@@ -65,12 +65,16 @@ PULL_OBSERVATIONS_ACTION_ID = "pull_observations"
 #   VEHICLES_SOURCE_ID        {<vehicleId>: <epoch ms of the vehicle's last position Gundi answered>}
 #   PAUSE_SOURCE_ID           {"until": <epoch s>, "reason": <text>}: no run calls Bidtrack before then
 #   RUN_LOCK_SOURCE_ID        held while a pull runs, so a slow run is never overlapped by the next one
-#   UNREADABLE_REPORT_SOURCE_ID / FUTURE_REPORT_SOURCE_ID  set for REPORT_EVERY_SECONDS once published
+#   HELD_SOURCE_ID            {<vehicleId>: <epoch ms>}: a position Gundi refused once on weak evidence, sent again
+#   UNREADABLE_REPORT_SOURCE_ID / FUTURE_REPORT_SOURCE_ID / REFUSED_REPORT_SOURCE_ID  set for REPORT_EVERY_SECONDS
+#                             once published
 VEHICLES_SOURCE_ID = "__vehicle_cursors__"
+HELD_SOURCE_ID = "__refused_once__"
 PAUSE_SOURCE_ID = "__pause__"
 RUN_LOCK_SOURCE_ID = "__pull_observations_run_lock__"
 UNREADABLE_REPORT_SOURCE_ID = "__reported__:unreadable"
 FUTURE_REPORT_SOURCE_ID = "__reported__:in_the_future"
+REFUSED_REPORT_SOURCE_ID = "__reported__:refused"
 # Bidtrack tokens, kept between runs as v1 did (v1 kept them 24 hours in Redis), under a key made from the API root
 # and the username: {"access_token": <text>, "expires_at": <epoch s>}.
 TOKEN_ACTION_ID = "bidtrack_token"
@@ -494,6 +498,8 @@ class _ObservationsPuller:
         self.dropped = {reason: 0 for reason in (UNCHANGED, AT_OR_BEFORE, IN_THE_FUTURE, ZERO_POSITION,
                                                  OUT_OF_RANGE)}
         self.future_vehicles: Dict[str, str] = {}  # id -> name
+        self.refused_vehicles: Dict[str, str] = {}  # id -> name, of positions skipped as Gundi refused them
+        self.held = 0  # positions refused once on weak evidence, sent again next run
 
     async def _post(self, chunk: List[Tuple[Vehicle, dict]], accepted: List[Vehicle],
                     refused: List[Vehicle]) -> None:
@@ -528,13 +534,21 @@ class _ObservationsPuller:
         """Send the positions in batches, moving each vehicle's cursor once Gundi has answered its position; False if
         send-by came first. Cursors are saved after each batch, and when a send fails partway.
 
-        A position Gundi refuses on its own is skipped (its cursor moves) only when Gundi accepted others in this
-        run: then the refusal is about that position's data. When Gundi has accepted nothing, the fault is likely
-        Gundi's (its configuration, say), so nothing is skipped: the refused positions' cursors stay, and the run
-        ends with Gundi's error (plan.md section 3). With cursors, a run often sends one position, so a lone
-        position refused is not taken as the data's fault either.
+        A position Gundi refuses on its own is skipped (its cursor moves) only on good evidence that the refusal is
+        about its data:
+        - Gundi accepted other positions of the same batch: skipped now.
+        - Gundi accepted only earlier batches of the run (it may have started refusing everything since): held back
+          once. Its cursor stays, it is sent again last in the next run, and skipped if Gundi refuses that same
+          position again while accepting others.
+        - Gundi accepted nothing in the run: likely Gundi's fault (its configuration, say). Nothing is skipped or
+          held, and the run ends with Gundi's error.
         """
-        observations = [(vehicle, _observation(vehicle, self.config.subject_type)) for vehicle in vehicles]
+        saved_held = await _saved_state(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, HELD_SOURCE_ID)
+        held = {vehicle_id: at for vehicle_id, at in saved_held.items() if _is_time(at)}
+        was_held = {vehicle.id for vehicle in vehicles if held.get(vehicle.id) == vehicle.timestamp_ms}
+        # Positions held back last: by then this run has shown whether Gundi accepts anything.
+        ordered = sorted(vehicles, key=lambda vehicle: vehicle.id in was_held)
+        observations = [(vehicle, _observation(vehicle, self.config.subject_type)) for vehicle in ordered]
         complete = True
         try:
             for start in range(0, len(observations), OBSERVATIONS_BATCH_SIZE):
@@ -547,22 +561,40 @@ class _ObservationsPuller:
                         raise self.refusal
                 finally:
                     answered = list(accepted)
+                    skipped = []
                     if refused and self.sent:
-                        self.rejected += len(refused)
+                        for vehicle in refused:
+                            if accepted or vehicle.id in was_held:
+                                skipped.append(vehicle)
+                                held.pop(vehicle.id, None)
+                            else:
+                                held[vehicle.id] = vehicle.timestamp_ms
+                                self.held += 1
+                    if skipped:
+                        self.rejected += len(skipped)
+                        self.refused_vehicles.update((vehicle.id, vehicle.name) for vehicle in skipped)
                         logger.warning("Gundi refused the positions of %s; skipped (HTTP %s; integration %s)",
-                                       _listed([_label(vehicle.id, vehicle.name) for vehicle in refused]),
+                                       _listed([_label(vehicle.id, vehicle.name) for vehicle in skipped]),
                                        source_status_code(self.refusal), self.integration_id)
-                        answered += refused
+                        answered += skipped
                     if answered:
                         for vehicle in answered:
                             cursors[vehicle.id] = max(cursors.get(vehicle.id, vehicle.timestamp_ms),
                                                       vehicle.timestamp_ms)
+                            if vehicle.id in held and held[vehicle.id] <= cursors[vehicle.id]:
+                                del held[vehicle.id]
                         await _save(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, cursors, VEHICLES_SOURCE_ID,
                                     "the vehicle cursors")
         except _SendTimeUp:
             complete = False
         except GundiAPIError as e:
             raise _without_observations(e) from None
+        finally:
+            # A held position whose vehicle has since moved on is dropped.
+            held = {vehicle_id: at for vehicle_id, at in held.items() if at > cursors.get(vehicle_id, at - 1)}
+            if held != saved_held:
+                await _save(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, held, HELD_SOURCE_ID,
+                            "the positions held back")
         return complete
 
     def new_vehicles(self, vehicles: List[Vehicle], cursors: Dict[str, int], now: float) -> List[Vehicle]:
@@ -585,7 +617,7 @@ class _ObservationsPuller:
                 self.dropped[AT_OR_BEFORE] += 1
         return sorted(new.values(), key=lambda vehicle: vehicle.timestamp_ms)
 
-    # Reporting: at most two warnings a run, each at most once a day
+    # Reporting: at most three warnings a run, each at most once a day
 
     async def _due(self, source_id: str) -> bool:
         """Whether a report is due: not published in the last REPORT_EVERY_SECONDS. Reported if Redis fails."""
@@ -634,6 +666,14 @@ class _ObservationsPuller:
                 "future, and their positions are skipped until their clocks are fixed",
                 vehicles=_listed(sorted(_label(vehicle_id, name) for vehicle_id, name in self.future_vehicles.items())),
                 action="Check these vehicles' tracker clocks with Bidtrack.",
+                reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
+        if self.refused_vehicles and await self._due(REFUSED_REPORT_SOURCE_ID):
+            await self._warn(
+                REFUSED_REPORT_SOURCE_ID,
+                f"Gundi refused the positions of {_plural(len(self.refused_vehicles), 'vehicle')}; they were "
+                "skipped, and the rest was sent",
+                vehicles=_listed(sorted(_label(vehicle_id, name)
+                                        for vehicle_id, name in self.refused_vehicles.items())),
                 reported=f"at most once every {REPORT_EVERY_SECONDS // 3600} h")
 
 
@@ -737,6 +777,7 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         "unreadable_positions": vehicles.unreadable,
         "vehicles_without_id": vehicles.no_id,
         "positions_left_for_next_run": 0 if complete else len(new) - puller.sent - puller.rejected,
+        "positions_held_for_retry": puller.held,
     }
 
 

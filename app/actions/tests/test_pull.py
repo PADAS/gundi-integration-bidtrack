@@ -488,7 +488,7 @@ async def test_some_vehicles_unreadable_is_a_warning_not_a_failure(api, state, s
 
 
 @pytest.mark.asyncio
-async def test_at_most_two_warning_rows_a_run(api, state, sent, warnings, integration):
+async def test_at_most_two_warning_rows_a_run_without_refusals(api, state, sent, warnings, integration):
     """40 vehicles, 15 of them malformed (bidtrack_v2_migration.feature)."""
     for n in range(40):
         api.add(1000 + n, NOW - MINUTE)
@@ -566,15 +566,87 @@ async def test_a_lone_position_gundi_refuses_ends_the_run_and_isnt_skipped(api, 
     assert sent_vehicles(sent)[-1] == "1"
 
 
+def accept_then_refuse(accepted_calls):
+    """A Gundi that accepts its first `accepted_calls` requests, then refuses every one (a mid-run fault)."""
+    calls = []
+
+    async def send(observations, integration_id):
+        calls.append(observations)
+        if len(calls) > accepted_calls:
+            raise gundi_error(400)
+        return {}
+    return send
+
+
 @pytest.mark.asyncio
-async def test_a_refused_position_is_skipped_when_an_earlier_batch_was_accepted(api, state, sent, warnings,
-                                                                                integration, mocker):
+async def test_gundi_refusing_everything_mid_run_loses_no_position(api, state, sent, warnings, integration, mocker):
+    """Accepted earlier in the run is weak evidence: the refused positions are held back once, not skipped."""
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
+    for n in (1, 2, 3):
+        api.add(n, NOW - (4 - n) * MINUTE)  # sent oldest first: 1, then 2 and 3
+    sent.side_effect = accept_then_refuse(1)
+    result = await pull(integration)
+    assert (result["observations_sent"], result["observations_rejected"], result["positions_held_for_retry"]) == \
+        (1, 0, 2)
+    assert sorted(cursors(state, integration)) == ["1"]
+    assert titles(warnings) == []
+    sent.side_effect = None  # Gundi is back
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert sorted(sent_vehicles(sent)[-2:]) == ["2", "3"] and result["observations_rejected"] == 0
+    assert sorted(cursors(state, integration)) == ["1", "2", "3"]
+    assert not state.get(integration, handlers.HELD_SOURCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_position_refused_in_two_runs_is_skipped_and_warned_about(api, state, sent, warnings, integration,
+                                                                          mocker):
     mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
     api.add(1, NOW - 2 * MINUTE)
     api.add(2, NOW - MINUTE)
     sent.side_effect = refuse("2")
     result = await pull(integration)
-    assert result["observations_sent"] == 1 and result["observations_rejected"] == 1
+    assert (result["observations_rejected"], result["positions_held_for_retry"]) == (0, 1)
+    assert "2" not in cursors(state, integration)
+    # Next run: vehicle 1 moved, so Gundi accepts something; vehicle 2's same position is refused again, sent last.
+    api.add(1, NOW + 5 * MINUTE)
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert sent_vehicles(sent)[-2:] == ["1", "2"]
+    assert result["observations_rejected"] == 1 and "2" in cursors(state, integration)
+    assert titles(warnings) == ["Gundi refused the positions of 1 vehicle; they were skipped, and the rest was sent"]
+    assert warnings.call_args.kwargs["data"]["vehicles"] == "CA2 (2)"
+    assert not state.get(integration, handlers.HELD_SOURCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_held_position_refused_with_nothing_accepted_ends_the_run_and_isnt_skipped(
+        api, state, sent, warnings, integration, mocker):
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
+    api.add(1, NOW - 2 * MINUTE)
+    api.add(2, NOW - MINUTE)
+    sent.side_effect = refuse("2")
+    await pull(integration)
+    api.now = NOW + 10 * MINUTE  # vehicle 1 unchanged: only the held position is sent
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    assert "2" not in cursors(state, integration)
+    assert list(state.get(integration, handlers.HELD_SOURCE_ID)) == ["2"]  # still held, not skipped
+
+
+@pytest.mark.asyncio
+async def test_a_held_position_is_dropped_once_its_vehicle_moves_on(api, state, sent, warnings, integration, mocker):
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
+    api.add(1, NOW - 2 * MINUTE)
+    api.add(2, NOW - MINUTE)
+    sent.side_effect = refuse("2")
+    await pull(integration)
+    assert state.get(integration, handlers.HELD_SOURCE_ID)
+    sent.side_effect = None
+    api.add(2, NOW + 5 * MINUTE)  # a newer position replaces the held one, and is accepted
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert not state.get(integration, handlers.HELD_SOURCE_ID)
     assert sorted(cursors(state, integration)) == ["1", "2"]
 
 
