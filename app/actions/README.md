@@ -38,7 +38,7 @@ or connection error with its type and message), so observation data never reache
 
 ## Errors and the Logs tab
 
-- **Bidtrack unreachable or 5xx:** retried 3 times in the run, then the run fails (one ERROR row) and Pub/Sub's
+- **Bidtrack unreachable or 5xx:** tried 3 times in the run, then the run fails (one ERROR row) and Pub/Sub's
   redeliveries are skipped until a minute before the next tick. An outage is one ERROR row per tick; cdip marks the
   connection unhealthy at 3 in an hour.
 - **HTTP 429:** no run calls Bidtrack for 15 minutes.
@@ -70,3 +70,5 @@ At most three warnings a run, each at most once a day. The run's result always c
   runner doesn't check their `base_url` either.
 - The access token is saved unencrypted in Redis, for up to 24 h.
 - Cursors of vehicles Bidtrack no longer lists are never removed (a few bytes each).
+- Positions held back are sent last, so on an account whose runs keep reaching the send deadline they can wait several
+  runs. Nothing is lost: their cursors stay until Gundi answers.

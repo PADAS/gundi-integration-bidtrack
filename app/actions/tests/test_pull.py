@@ -649,6 +649,21 @@ async def test_a_held_position_is_dropped_once_its_vehicle_moves_on(api, state, 
     assert sorted(cursors(state, integration)) == ["1", "2"]
 
 
+@pytest.mark.asyncio
+async def test_a_held_position_is_dropped_once_its_vehicle_isnt_listed(api, state, sent, warnings, integration,
+                                                                       mocker):
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
+    api.add(1, NOW - 2 * MINUTE)
+    api.add(2, NOW - MINUTE)
+    sent.side_effect = refuse("2")
+    await pull(integration)
+    assert state.get(integration, handlers.HELD_SOURCE_ID)
+    del api.vehicles[2]  # removed from the account
+    api.add(1, NOW + 5 * MINUTE)
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert not state.get(integration, handlers.HELD_SOURCE_ID)
+
 
 def gundi_timeout_with_request(driver):
     """Gundi timing out on every retry: httpx's error, as send_observations_to_gundi re-raises it, holds the request."""

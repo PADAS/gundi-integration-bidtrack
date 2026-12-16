@@ -595,8 +595,11 @@ class _ObservationsPuller:
         except (GundiAPIError, httpx.HTTPError) as e:
             raise _without_observations(e) from None
         finally:
-            # A held position whose vehicle has since moved on is dropped.
-            held = {vehicle_id: at for vehicle_id, at in held.items() if at > cursors.get(vehicle_id, at - 1)}
+            # A held position is dropped once its vehicle has moved on, or has no new position in this run (no longer
+            # listed, or its later positions are skipped), so held entries don't pile up.
+            listed = {vehicle.id for vehicle in vehicles}
+            held = {vehicle_id: at for vehicle_id, at in held.items()
+                    if vehicle_id in listed and at > cursors.get(vehicle_id, at - 1)}
             if held != saved_held:
                 await _save(self.integration_id, PULL_OBSERVATIONS_ACTION_ID, held, HELD_SOURCE_ID,
                             "the positions held back")
@@ -794,7 +797,7 @@ async def _pull_observations(integration_id: str, credentials: Credentials, conf
         "dropped": dict(puller.dropped),
         "unreadable_positions": vehicles.unreadable,
         "vehicles_without_id": vehicles.no_id,
-        "positions_left_for_next_run": 0 if complete else len(new) - puller.sent - puller.rejected,
+        "positions_left_for_next_run": 0 if complete else len(new) - puller.sent - puller.rejected - puller.held,
         "positions_held_for_retry": puller.held,
     }
 
