@@ -1,0 +1,850 @@
+"""Tests for the Pull Observations action.
+
+Scenarios follow cdip-integrations/bidtrack/bidtrack_v2_migration.feature. The fake Bidtrack API (fake_bidtrack.py)
+serves vehicles the way the API probe of 2026-12-16 saw them.
+"""
+import logging
+import traceback
+import uuid
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+import respx
+import stamina
+from gundi_client_v2.errors import GundiAPIError
+
+from app.actions import handlers
+from app.actions.configurations import PullObservationsConfig
+from app.actions.tests.fake_bidtrack import (
+    AUTH,
+    DAY,
+    ENDPOINT,
+    HOST,
+    MINUTE,
+    NOW,
+    PASSWORD,
+    FakeBidtrack,
+    InMemoryState,
+    iso,
+)
+from app.services.errors import (
+    IntegrationAuthError,
+    IntegrationBadResponseError,
+    IntegrationConnectionError,
+    IntegrationError,
+    IntegrationRateLimitError,
+)
+from app.services.retry_policies import is_retryable_failure
+
+# Fixtures
+
+
+@pytest.fixture(autouse=True)
+def no_retry_waits():
+    stamina.set_testing(True, attempts=3)
+    yield
+    stamina.set_testing(False)
+
+
+@pytest.fixture
+def api(mocker):
+    fake = FakeBidtrack()
+    mocker.patch.object(handlers, "_clock", side_effect=lambda: fake.clock)
+    mocker.patch.object(handlers, "_now", side_effect=lambda: fake.now)
+    with respx.mock(base_url=HOST, assert_all_called=False) as mock:
+        mock.route().mock(side_effect=fake.handle)
+        yield fake
+
+
+@pytest.fixture
+def state(mocker):
+    store = InMemoryState()
+    mocker.patch.object(handlers, "state_manager", store)
+    return store
+
+
+@pytest.fixture
+def sent(mocker):
+    return mocker.patch.object(handlers, "send_observations_to_gundi", new_callable=AsyncMock, return_value={})
+
+
+@pytest.fixture
+def warnings(mocker):
+    return mocker.patch.object(handlers, "log_action_activity", new_callable=AsyncMock)
+
+
+@pytest.fixture(autouse=True)
+def activity(mocker):
+    return mocker.patch("app.services.activity_logger.publish_event", new_callable=AsyncMock)
+
+
+@pytest.fixture
+def integration():
+    return SimpleNamespace(id=uuid.uuid4(), base_url="",
+                           configurations=[SimpleNamespace(action=SimpleNamespace(value="auth"), data=dict(AUTH))])
+
+
+async def pull(integration, **config):
+    return await handlers.action_pull_observations(integration=integration,
+                                                   action_config=PullObservationsConfig(**config))
+
+
+def observations(sent):
+    return [o for call in sent.call_args_list for o in call.kwargs["observations"]]
+
+
+def sent_vehicles(sent):
+    return [o["source"] for o in observations(sent)]
+
+
+def titles(warnings):
+    return [call.kwargs["title"] for call in warnings.call_args_list]
+
+
+def gundi_error(status):
+    return GundiAPIError(status_code=status, detail=f"HTTP {status}")
+
+
+def refuse(*ids, status=400):
+    """A Gundi that refuses any request holding a position of one of `ids`."""
+    async def send(observations, integration_id):
+        if any(o["source"] in ids for o in observations):
+            raise gundi_error(status)
+        return {}
+    return send
+
+
+def cursors(state, integration):
+    return state.get(integration, handlers.VEHICLES_SOURCE_ID)
+
+
+# The observation
+
+@pytest.mark.asyncio
+async def test_a_vehicle_becomes_one_observation_as_v1_shaped_it(api, state, sent, warnings, integration):
+    api.add(101, "2026-12-15T09:50:00", reg_no=" ABC123GP           ", lat=-25.7, lon=28.2)
+
+    result = await pull(integration)
+
+    [observation] = observations(sent)
+    assert observation == {
+        "source": "101",
+        "source_name": "ABC123GP",
+        # v1 got its subject type from Gundi v1's device-group settings; v2 sends the connection's, truck by default.
+        "subject_type": "truck",
+        "type": "tracking-device",
+        # Johannesburg time (UTC+2), as v1 read it.
+        "recorded_at": "2026-12-15T07:50:00+00:00",
+        "location": {"lat": -25.7, "lon": 28.2},
+        # The whole vehicle record, unchanged, as v1.
+        "additional": api.vehicles[101],
+    }
+    assert result["observations_sent"] == 1 and result["vehicles"] == 1
+    assert sent.call_args.kwargs["integration_id"] == str(integration.id)
+    assert warnings.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_the_connections_subject_type_is_sent(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    await pull(integration, subject_type="Car")
+    assert observations(sent)[0]["subject_type"] == "car"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reg_no", ["", "   "])
+async def test_a_vehicle_without_a_reg_no_is_named_after_its_id(api, state, sent, warnings, integration, reg_no):
+    api.add(102, NOW - MINUTE, reg_no=reg_no)
+    await pull(integration)
+    assert observations(sent)[0]["source_name"] == "102"
+
+
+@pytest.mark.asyncio
+async def test_a_time_with_an_offset_is_read(api, state, sent, warnings, integration):
+    api.add(101, "2026-12-15T07:55:00Z")
+    api.add(102, "2026-12-15T09:56:00+02:00")
+    await pull(integration)
+    assert sorted(o["recorded_at"] for o in observations(sent)) == [
+        "2026-12-15T07:55:00+00:00", "2026-12-15T07:56:00+00:00"]
+
+
+# Which positions are sent
+
+@pytest.mark.asyncio
+async def test_each_run_sends_each_vehicles_latest_position(api, state, sent, warnings, integration):
+    for n in (101, 102, 103):
+        api.add(n, NOW - n)
+    result = await pull(integration)
+    assert sorted(sent_vehicles(sent)) == ["101", "102", "103"] and result["observations_sent"] == 3
+
+
+@pytest.mark.asyncio
+async def test_the_first_run_sends_old_positions_too_as_v1(api, state, sent, warnings, integration):
+    """v1 sends every vehicle's latest position, however old; EarthRanger keeps the newest per subject."""
+    api.add(101, NOW - 90 * DAY)
+    await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+
+
+@pytest.mark.asyncio
+async def test_an_unchanged_position_isnt_sent_again(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    await pull(integration)
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+    assert result["dropped"]["unchanged"] == 1 and result["observations_sent"] == 0
+
+
+@pytest.mark.asyncio
+async def test_a_vehicles_new_position_is_sent_next_run(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    api.add(102, NOW - 2 * MINUTE)
+    await pull(integration)
+    api.now = NOW + 10 * MINUTE
+    api.add(101, NOW + 9 * MINUTE, lat=-25.8)
+    await pull(integration)
+    assert [(o["source"], o["recorded_at"]) for o in observations(sent)] == [
+        ("102", iso(NOW - 2 * MINUTE)), ("101", iso(NOW - MINUTE)), ("101", iso(NOW + 9 * MINUTE))]
+
+
+@pytest.mark.asyncio
+async def test_a_position_older_than_the_last_one_sent_is_skipped(api, state, sent, warnings, integration):
+    """A tracker whose clock was reset."""
+    api.add(101, NOW - MINUTE)
+    await pull(integration)
+    api.now = NOW + 10 * MINUTE
+    api.add(101, NOW - DAY)
+    result = await pull(integration)
+    assert sent_vehicles(sent) == ["101"] and result["dropped"]["at_or_before"] == 1
+    assert cursors(state, integration)["101"] == (NOW - MINUTE) * 1000
+
+
+@pytest.mark.asyncio
+async def test_an_empty_vehicle_list_completes_without_sending(api, state, sent, warnings, integration):
+    result = await pull(integration)
+    assert sent.call_count == 0
+    assert result["vehicles"] == 0 and result["observations_sent"] == 0 and result["positions_left_for_next_run"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("order", ["older first", "newer first"])
+async def test_a_repeated_vehicle_id_sends_its_newest_position_once(api, state, sent, warnings, integration,
+                                                                   order):
+    api.add(101, NOW - 2 * MINUTE)
+    older = dict(api.vehicles[101])
+    api.add(101, NOW - MINUTE)
+    api.raw = [older, api.vehicles[101]] if order == "older first" else [api.vehicles[101], older]
+    result = await pull(integration)
+    assert [o["recorded_at"] for o in observations(sent)] == [iso(NOW - MINUTE)]
+    assert result["dropped"]["at_or_before"] == 1
+
+
+# Future times (plan.md section 0)
+
+@pytest.mark.asyncio
+async def test_a_date_in_the_future_is_skipped_and_doesnt_block_the_vehicle(api, state, sent, warnings, integration):
+    api.add(101, NOW + 3 * DAY)
+    result = await pull(integration)
+    assert sent.call_count == 0 and result["dropped"]["in_the_future"] == 1
+    assert "101" not in (cursors(state, integration) or {})  # a future position sets no cursor
+    api.now = NOW + 10 * MINUTE
+    api.add(101, NOW + 10 * MINUTE)
+    await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+
+
+@pytest.mark.asyncio
+async def test_a_position_slightly_ahead_is_sent_but_cant_hold_the_vehicle_back(api, state, sent, warnings,
+                                                                               integration):
+    api.add(101, NOW + 3 * MINUTE)
+    api.add(102, NOW + 5 * MINUTE)
+    await pull(integration)
+    assert sorted(sent_vehicles(sent)) == ["101", "102"]
+    assert cursors(state, integration)["101"] <= (NOW + 5 * MINUTE) * 1000
+    # Served again while still ahead of now: not sent twice.
+    api.now = NOW + MINUTE
+    await pull(integration)
+    assert sent.call_count == 1
+    # The next position, dated after it, is sent.
+    api.add(101, NOW + 4 * MINUTE)
+    await pull(integration)
+    assert sent_vehicles(sent)[-1] == "101" and observations(sent)[-1]["recorded_at"] == iso(NOW + 4 * MINUTE)
+
+
+@pytest.mark.asyncio
+async def test_a_saved_cursor_beyond_the_tolerance_is_ignored(api, state, sent, warnings, integration):
+    """Capped instead, it would still be after every real position and hold the vehicle back."""
+    state.put(integration, handlers.VEHICLES_SOURCE_ID, {"101": (NOW + 30 * MINUTE) * 1000,
+                                                        "102": (NOW + 6 * MINUTE) * 1000})
+    api.add(101, NOW - MINUTE)  # a real position, before the damaged saved time
+    api.add(102, NOW + 6 * MINUTE)  # a cursor 6 min ahead was a position within the tolerance then: kept
+    await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ahead, sent_it", [(5 * MINUTE, True), (5 * MINUTE + 1, False), (6 * MINUTE, False)])
+async def test_the_future_tolerance_is_5_minutes(api, state, sent, warnings, integration, ahead, sent_it):
+    api.add(101, NOW + ahead)
+    result = await pull(integration)
+    assert (sent_vehicles(sent) == ["101"]) is sent_it
+    assert result["dropped"]["in_the_future"] == (0 if sent_it else 1)
+
+
+@pytest.mark.asyncio
+async def test_vehicles_reporting_future_times_are_warned_about_once_a_day(api, state, sent, warnings, integration):
+    api.add(101, NOW + DAY)
+    await pull(integration)
+    assert titles(warnings) == ["1 vehicle can't be pulled: they report times in the future, and their positions "
+                                "are skipped until their clocks are fixed"]
+    assert warnings.call_args.kwargs["data"]["vehicles"] == ["101"]
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert warnings.call_count == 1
+    state.expire_reports()
+    await pull(integration)
+    assert warnings.call_count == 2
+
+
+# Saved cursors, read defensively
+
+@pytest.mark.asyncio
+async def test_damaged_vehicle_cursors_are_ignored(api, state, sent, warnings, integration):
+    for n in (101, 102, 103):
+        api.add(n, NOW - MINUTE)
+    state.put(integration, handlers.VEHICLES_SOURCE_ID, {
+        "101": (NOW + 30 * DAY) * 1000,  # far in the future: would hold the vehicle back for a month
+        "102": "x",
+        "103": (NOW - 10 * MINUTE) * 1000,
+    })
+    await pull(integration)
+    assert sorted(sent_vehicles(sent)) == ["101", "102", "103"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("saved", [["junk"], "x", {"101": float("-inf"), "102": float("nan")}, {"101": True}])
+async def test_vehicle_cursors_that_cant_be_read_are_ignored(api, state, sent, warnings, integration, saved):
+    api.add(101, NOW - MINUTE)
+    state.put(integration, handlers.VEHICLES_SOURCE_ID, saved)
+    await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+
+
+# Bad vehicles are skipped, the rest is sent (plan.md section 2)
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fields, counted", [
+    ({"lastPosition": None}, "unreadable_positions"),
+    ({"lastPosition": "never"}, "unreadable_positions"),
+    ({"lastPosition": "01/02/2026 10:00:00"}, "unreadable_positions"),  # ambiguous: never guessed
+    ({"latitude": None}, "unreadable_positions"),
+    ({"vehicleId": None}, "vehicles_without_id"),
+    ({"regNo": None}, None),  # sent, named after its id
+])
+async def test_a_bad_vehicle_is_skipped_not_the_whole_run(api, state, sent, warnings, integration, fields, counted):
+    for n in (101, 102, 103):
+        api.add(n, NOW - MINUTE)
+    api.vehicles[102].update(fields)
+    result = await pull(integration)
+    if counted:
+        assert sorted(sent_vehicles(sent)) == ["101", "103"] and result[counted] == 1
+    else:
+        assert sorted(sent_vehicles(sent)) == ["101", "102", "103"]
+    assert result["vehicles"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lat, lon, reason", [
+    (0, 0, "zero_position"), (95, 28.2, "out_of_range"), (-25.7, 200, "out_of_range"),
+])
+async def test_a_bad_position_is_skipped_and_counted(api, state, sent, warnings, integration, lat, lon, reason):
+    api.add(102, NOW - MINUTE, lat=lat, lon=lon)
+    api.add(101, NOW - MINUTE)
+    result = await pull(integration)
+    assert sent_vehicles(sent) == ["101"] and result["dropped"][reason] == 1
+
+
+@pytest.mark.asyncio
+async def test_unreadable_vehicles_are_warned_about_once_a_day(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    api.add(102, None)
+    api.add(103, NOW - MINUTE)
+    api.vehicles[103]["vehicleId"] = None
+    await pull(integration)
+    assert titles(warnings) == ["Bidtrack sent 2 vehicles v2 couldn't read; they were skipped, and the rest was sent"]
+    data = warnings.call_args.kwargs["data"]
+    assert (data["unreadable_positions"], data["vehicles_without_id"]) == (1, 1)
+    assert "Main Rd" not in str(data)  # the sample holds only the fields that matter
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert warnings.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_at_most_two_warning_rows_a_run(api, state, sent, warnings, integration):
+    """40 vehicles, 15 of them malformed (bidtrack_v2_migration.feature)."""
+    for n in range(40):
+        api.add(1000 + n, NOW - MINUTE)
+    for n in range(5):
+        api.vehicles[1000 + n]["lastPosition"] = None
+        api.vehicles[1010 + n]["vehicleId"] = None
+        api.vehicles[1020 + n]["lastPosition"] = "2027-12-15T10:00:00"  # a year ahead
+    await pull(integration)
+    assert warnings.call_count == 2
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert warnings.call_count == 2
+
+
+# Gundi refusing observations: split, skip the refused one (plan.md section 3)
+
+@pytest.mark.asyncio
+async def test_an_observation_gundi_refuses_is_skipped_and_the_rest_sent(api, state, sent, warnings, integration):
+    for n in range(1, 6):
+        api.add(n, NOW - n * MINUTE)
+    sent.side_effect = refuse("3")
+
+    result = await pull(integration)
+
+    accepted = [o["source"] for call in sent.call_args_list if not any(
+        o["source"] == "3" for o in call.kwargs["observations"]) for o in call.kwargs["observations"]]
+    assert sorted(accepted) == ["1", "2", "4", "5"]
+    assert result["observations_sent"] == 4 and result["observations_rejected"] == 1
+    # Refused on its own: its cursor moves, so it isn't refused again every run. Its next position replaces it.
+    assert "3" in cursors(state, integration)
+    sent.reset_mock()
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert sent.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_gundi_refusing_every_position_skips_none(api, state, sent, warnings, integration):
+    """Likely Gundi's fault (its configuration, say), not the data's: nothing is skipped for good."""
+    for n in range(1, 4):
+        api.add(n, NOW - n * MINUTE)
+    sent.side_effect = gundi_error(400)
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    assert not cursors(state, integration)
+    sent.side_effect = None
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert sorted(sent_vehicles(sent)[-3:]) == ["1", "2", "3"]
+
+
+@pytest.mark.asyncio
+async def test_gundi_refusing_every_position_past_the_split_budget_skips_none(api, state, sent, warnings,
+                                                                             integration, mocker):
+    mocker.patch.object(handlers, "GUNDI_SPLIT_REQUESTS_PER_RUN", 2)
+    for n in range(1, 6):
+        api.add(n, NOW - n * MINUTE)
+    sent.side_effect = gundi_error(422)
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    assert not cursors(state, integration)
+    assert sent.call_count <= 1 + 2  # the batch, then one split into halves
+
+
+@pytest.mark.asyncio
+async def test_a_lone_position_gundi_refuses_ends_the_run_and_isnt_skipped(api, state, sent, warnings, integration):
+    """With cursors, a run often sends one position: if Gundi refuses everything, that one mustn't be lost."""
+    api.add(1, NOW - MINUTE)
+    sent.side_effect = refuse("1")
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    assert not cursors(state, integration)
+    sent.side_effect = None
+    await pull(integration)
+    assert sent_vehicles(sent)[-1] == "1"
+
+
+@pytest.mark.asyncio
+async def test_a_refused_position_is_skipped_when_an_earlier_batch_was_accepted(api, state, sent, warnings,
+                                                                                integration, mocker):
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 1)
+    api.add(1, NOW - 2 * MINUTE)
+    api.add(2, NOW - MINUTE)
+    sent.side_effect = refuse("2")
+    result = await pull(integration)
+    assert result["observations_sent"] == 1 and result["observations_rejected"] == 1
+    assert sorted(cursors(state, integration)) == ["1", "2"]
+
+
+@pytest.mark.asyncio
+async def test_a_gundi_outage_moves_no_cursor_and_ends_the_run(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    sent.side_effect = gundi_error(503)
+    with pytest.raises(GundiAPIError):
+        await pull(integration)
+    assert not cursors(state, integration)
+    sent.side_effect = None
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert sent_vehicles(sent)[-1] == "101"
+
+
+@pytest.mark.asyncio
+async def test_a_send_cut_off_by_time_keeps_what_was_answered(api, state, sent, warnings, integration, mocker):
+    mocker.patch.object(handlers, "OBSERVATIONS_BATCH_SIZE", 2)
+    for n in range(1, 6):
+        api.add(n, NOW - n * MINUTE)
+    send_by = handlers._deadlines(0.0)[1]
+
+    async def slow(observations, integration_id):
+        api.clock = send_by  # the run's time to send is up after this batch
+        return {}
+    sent.side_effect = slow
+
+    result = await pull(integration)
+
+    assert sent.call_count == 1 and result["positions_left_for_next_run"] == 3
+    assert sorted(cursors(state, integration)) == ["4", "5"]  # oldest first
+    # The next run sends the rest.
+    sent.side_effect = None
+    api.clock = 0.0
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)
+    assert sorted(sent_vehicles(sent)[2:]) == ["1", "2", "3"]
+
+
+# The token (plan.md section 0)
+
+@pytest.mark.asyncio
+async def test_login_uses_the_password_grant_and_the_list_the_bearer_token(api, state, sent, warnings, integration):
+    await pull(integration)
+    assert api.logins == [{"grant_type": "password", "username": "fleet1", "password": PASSWORD}]
+    assert api.vehicle_requests == ["Bearer TOKEN-1-" + "x" * 40]
+
+
+@pytest.mark.asyncio
+async def test_the_token_is_kept_between_runs(api, state, sent, warnings, integration):
+    await pull(integration)
+    api.now = NOW + 2 * 3600
+    await pull(integration)
+    assert len(api.logins) == 1 and len(api.vehicle_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_only_the_token_and_its_expiry_are_kept_of_the_login(api, state, sent, warnings, integration):
+    """The login's answer echoes the password; none of it but the token is saved."""
+    await pull(integration)
+    [(key, value)] = [(k, v) for k, v in state.values.items() if k[1] == handlers.TOKEN_ACTION_ID]
+    assert set(value) == {"access_token", "expires_at"}
+    assert value["expires_at"] == NOW + 86399 - 60
+    assert PASSWORD not in str(state.values) and "fleet1" not in key[2]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expires_in, kept_for", [(3600, 3600), (172800, 86400), (None, 86400)])
+async def test_the_token_is_kept_for_the_shorter_of_a_day_and_its_lifetime(api, state, sent, warnings, integration,
+                                                                          expires_in, kept_for):
+    api.expires_in = expires_in
+    await pull(integration)
+    api.now = NOW + kept_for - 61
+    await pull(integration)
+    assert len(api.logins) == 1
+    api.now = NOW + kept_for - 59
+    await pull(integration)
+    assert len(api.logins) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", [{"username": "fleet2"}, {"endpoint": "https://other.example.test/restintegration/"}])
+async def test_a_changed_username_or_endpoint_never_reuses_the_old_token(api, state, sent, warnings, integration,
+                                                                        change, mocker):
+    await pull(integration)
+    integration.configurations[0].data = {**AUTH, **change}
+    login = mocker.patch.object(handlers.client, "login", new_callable=AsyncMock,
+                                return_value=handlers.client.Token("OTHER"))
+    mocker.patch.object(handlers.client, "get_vehicles", new_callable=AsyncMock,
+                        return_value=handlers.client.VehicleList())
+    await pull(integration)
+    assert login.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cached", [
+    {"access_token": "TOKEN-1-" + "x" * 40, "expires_at": NOW + 3 * DAY},  # further ahead than a token lives
+    {"access_token": "TOKEN-1-" + "x" * 40, "expires_at": NOW - 1},
+    {"access_token": None, "expires_at": NOW + 3600},
+    {"access_token": "  ", "expires_at": NOW + 3600},
+    {"access_token": "TOKEN-1-" + "x" * 40, "expires_at": "later"},
+    ["junk"],
+])
+async def test_a_damaged_saved_token_isnt_used(api, state, sent, warnings, integration, cached):
+    session = handlers._Session(str(integration.id), handlers._get_credentials(integration))
+    state.put(integration, session.cache_key, cached, action_id=handlers.TOKEN_ACTION_ID)
+    await pull(integration)
+    assert len(api.logins) == 1 and len(api.vehicle_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_an_expired_token_costs_one_login_not_the_run(api, state, sent, warnings, integration):
+    """v1 dropped the token and lost the run."""
+    api.add(101, NOW - MINUTE)
+    await pull(integration)
+    api.expire_tokens()
+    api.now = NOW + 10 * MINUTE
+    api.add(101, NOW + 9 * MINUTE)
+    await pull(integration)
+    assert len(api.logins) == 2 and len(api.vehicle_requests) == 3
+    assert sent_vehicles(sent) == ["101", "101"]
+
+
+@pytest.mark.asyncio
+async def test_a_401_straight_after_a_new_login_ends_the_run_finally(api, state, sent, warnings, integration):
+    api.vehicle_answers = [httpx.Response(401, json={"message": "Authorization has been denied for this request."})]
+    with pytest.raises(IntegrationBadResponseError) as error:
+        await pull(integration)
+    assert len(api.logins) == 1 and len(api.vehicle_requests) == 1
+    assert error.value.status_code == 400 and not is_retryable_failure(error.value)
+    assert "refused the vehicle list" in str(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_second_401_after_a_new_login_ends_the_run(api, state, sent, warnings, integration):
+    await pull(integration)  # a token is kept
+    api.now = NOW + 10 * MINUTE
+    api.vehicle_answers = [httpx.Response(401)]
+    with pytest.raises(IntegrationBadResponseError):
+        await pull(integration)
+    assert len(api.logins) == 2 and len(api.vehicle_requests) == 3  # one re-login, one repeat, no more
+
+
+@pytest.mark.asyncio
+async def test_no_repeat_after_a_re_login_past_the_deadline(api, state, sent, warnings, integration):
+    await pull(integration)
+    api.expire_tokens()
+    api.now = NOW + 10 * MINUTE
+
+    def late():
+        api.clock = handlers._deadlines(0.0)[0]
+    api.on_vehicles = late
+    with pytest.raises(IntegrationError, match="Ran out of time"):
+        await pull(integration)
+    assert len(api.vehicle_requests) == 2
+
+
+# Pauses: HTTP 429 and a refused login (plan.md section 0)
+
+@pytest.mark.asyncio
+async def test_a_rate_limited_connection_waits_before_calling_bidtrack_again(api, state, sent, warnings,
+                                                                             integration):
+    api.vehicle_answers = [httpx.Response(429)]
+    with pytest.raises(IntegrationRateLimitError) as error:
+        await pull(integration)
+    assert is_retryable_failure(error.value)
+    assert "until 2026-12-15T08:15:00Z" in str(error.value)
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID)["until"] == NOW + 15 * MINUTE
+    assert len(api.vehicle_requests) == 1  # not retried within the run
+
+    # The run at 10:10 (and any redelivery) ends quietly, without calling Bidtrack.
+    api.vehicle_answers = []
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert result["skipped"].startswith("Paused until 2026-12-15T08:15:00Z")
+    assert len(api.vehicle_requests) == 1 and len(api.logins) == 1
+
+    # The run at 10:20 reads normally, and the pause is cleared.
+    api.now = NOW + 20 * MINUTE
+    await pull(integration)
+    assert len(api.vehicle_requests) == 2
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_429_at_login_pauses(api, state, sent, warnings, integration):
+    api.login_answers = [httpx.Response(429)]
+    with pytest.raises(IntegrationRateLimitError):
+        await pull(integration)
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID)
+
+
+@pytest.mark.asyncio
+async def test_a_refused_login_isnt_redelivered_and_doesnt_pause(api, state, sent, warnings, integration):
+    integration.configurations[0].data = {**AUTH, "password": "wrong-pw"}
+    with pytest.raises(IntegrationAuthError) as error:
+        await pull(integration)
+    assert not is_retryable_failure(error.value) and error.value.status_code == 400
+    assert "invalid_grant" in str(error.value) and "wrong-pw" not in str(error.value)
+    assert len(api.logins) == 1  # not retried within the run
+    # No pause: once the password is fixed, the next run (or "Run now") uses it.
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+    integration.configurations[0].data = dict(AUTH)
+    api.now = NOW + 10 * MINUTE
+    result = await pull(integration)
+    assert "skipped" not in result and len(api.logins) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("pause", [
+    {"until": NOW + 2 * 3600},  # further ahead than a pause can be: damaged
+    {"until": NOW - 1},
+    {"until": "later"},
+    ["x"],
+])
+async def test_a_damaged_or_ended_pause_doesnt_stop_the_run(api, state, sent, warnings, integration, pause):
+    state.put(integration, handlers.PAUSE_SOURCE_ID, pause)
+    result = await pull(integration)
+    assert "skipped" not in result and len(api.vehicle_requests) == 1
+
+
+# Failures that stop the run, and how Pub/Sub treats them (plan.md section 0, "Errors vs warnings")
+
+@pytest.mark.asyncio
+async def test_unreachable_is_retried_then_a_retryable_connection_error(api, state, sent, warnings, integration):
+    api.login_answers = [httpx.ConnectError("refused")]
+    with pytest.raises(IntegrationConnectionError, match="Bidtrack couldn't be reached") as error:
+        await pull(integration)
+    assert is_retryable_failure(error.value) and len(api.logins) == 3
+
+
+@pytest.mark.asyncio
+async def test_a_server_error_is_retried_then_left_to_pubsub(api, state, sent, warnings, integration):
+    api.vehicle_answers = [httpx.Response(500)]
+    with pytest.raises(IntegrationBadResponseError, match="server error") as error:
+        await pull(integration)
+    assert len(api.vehicle_requests) == 3  # stamina's attempts
+    assert error.value.status_code == 500 and is_retryable_failure(error.value)
+
+
+@pytest.mark.asyncio
+async def test_a_server_error_that_passes_is_retried_within_the_run(api, state, sent, warnings, integration):
+    api.add(101, NOW - MINUTE)
+    api.vehicle_answers = [httpx.Response(502), None]
+    await pull(integration)
+    assert sent_vehicles(sent) == ["101"]
+
+
+@pytest.mark.asyncio
+async def test_an_unreadable_answer_is_final(api, state, sent, warnings, integration):
+    api.vehicle_answers = [httpx.Response(200, text="<html>maintenance</html>")]
+    with pytest.raises(IntegrationBadResponseError, match="couldn't read") as error:
+        await pull(integration)
+    assert not is_retryable_failure(error.value) and len(api.vehicle_requests) == 1
+
+
+@pytest.mark.asyncio
+async def test_another_client_error_is_final(api, state, sent, warnings, integration):
+    api.vehicle_answers = [httpx.Response(403)]
+    with pytest.raises(IntegrationBadResponseError) as error:
+        await pull(integration)
+    assert error.value.status_code == 403 and not is_retryable_failure(error.value)
+    assert len(api.vehicle_requests) == 1  # not retried within the run
+    assert state.get(integration, handlers.PAUSE_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_final(api, state, sent, warnings, integration):
+    """A wrong path or a login page: it repeats, and a status below 400 would be redelivered."""
+    api.vehicle_answers = [httpx.Response(302, headers={"Location": "/login"})]
+    with pytest.raises(IntegrationBadResponseError, match="HTTP 302") as error:
+        await pull(integration)
+    assert not is_retryable_failure(error.value) and len(api.vehicle_requests) == 1
+
+
+# The run lock and the deadline
+
+@pytest.mark.asyncio
+async def test_a_run_is_skipped_while_another_holds_the_lock(api, state, sent, warnings, integration):
+    state.put(integration, handlers.RUN_LOCK_SOURCE_ID, 1)
+    result = await pull(integration)
+    assert "skipped" in result and api.logins == [] and api.vehicle_requests == []
+
+
+@pytest.mark.asyncio
+async def test_the_lock_is_released_after_a_run_and_after_a_failure(api, state, sent, warnings, integration):
+    await pull(integration)
+    assert state.get(integration, handlers.RUN_LOCK_SOURCE_ID) is None
+    api.vehicle_answers = [httpx.Response(503)]
+    with pytest.raises(IntegrationError):
+        await pull(integration)
+    assert state.get(integration, handlers.RUN_LOCK_SOURCE_ID) is None
+
+
+@pytest.mark.asyncio
+async def test_the_lock_outlives_the_runners_limit(api, state, sent, warnings, integration):
+    seen = {}
+
+    def look():
+        seen["ttl"] = state.ttls[(str(integration.id), "pull_observations", handlers.RUN_LOCK_SOURCE_ID)]
+    api.on_vehicles = look
+    await pull(integration)
+    assert seen["ttl"] > handlers.settings.MAX_ACTION_EXECUTION_TIME
+
+
+@pytest.mark.asyncio
+async def test_a_lock_held_past_its_release_time_isnt_deleted(api, state, sent, warnings, integration):
+    def slow():
+        # Past the time the lock could still be deleted before it expires (and a later run took it).
+        api.clock = handlers.settings.MAX_ACTION_EXECUTION_TIME + handlers.RUN_LOCK_TTL_MARGIN_SECONDS
+    api.on_vehicles = slow
+    await pull(integration)
+    assert state.get(integration, handlers.RUN_LOCK_SOURCE_ID) == 1
+
+
+# Secrets: never in a log, an error or a failure event
+
+def secrets():
+    return (PASSWORD, "TOKEN-1-", "TOKEN-2-")
+
+
+@pytest.mark.asyncio
+async def test_no_secret_reaches_the_service_log(api, state, sent, warnings, integration, caplog):
+    caplog.set_level(logging.DEBUG)
+    api.add(101, NOW - MINUTE)
+    await pull(integration)
+    api.expire_tokens()
+    api.now = NOW + 10 * MINUTE
+    await pull(integration)  # a re-login
+    api.vehicle_answers = [httpx.ReadTimeout("slow")]
+    api.now = NOW + 20 * MINUTE
+    with pytest.raises(IntegrationConnectionError):
+        await pull(integration)
+    assert not [secret for secret in secrets() if secret in caplog.text]
+    assert f"HTTP Request: POST {ENDPOINT}token " in caplog.text  # the requests are still logged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [httpx.Response(500), httpx.ReadTimeout("slow"), httpx.Response(401),
+                                    httpx.Response(200, text="not json")])
+async def test_no_secret_reaches_a_failure_event(api, state, sent, warnings, integration, activity, mocker, answer):
+    """The Failed event carries the whole traceback, chained causes included."""
+    from app.services import action_runner
+    published = mocker.patch.object(action_runner, "publish_event", new_callable=AsyncMock)
+    await pull(integration)  # a token is kept, so the failing run sends it
+    api.vehicle_answers = [answer]
+    api.now = NOW + 10 * MINUTE
+    error = None
+    try:
+        await pull(integration)
+    except Exception as e:  # handled inside the except, as the runner does, so the event carries the traceback
+        error = e
+        await action_runner._handle_error(e, integration_id=str(integration.id), action_id="pull_observations",
+                                          classify_heuristics=True)
+    assert error is not None
+    events = [call.kwargs["event"].json() for mock in (activity, published) for call in mock.call_args_list]
+    traced = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+    assert len(published.call_args_list) == 1
+    for text in (*events, traced, str(error)):
+        assert not [secret for secret in secrets() if secret in text], text
+
+
+@pytest.mark.asyncio
+async def test_a_refused_login_leaks_no_password_to_a_failure_event(api, state, sent, warnings, integration,
+                                                                    activity, mocker):
+    from app.services import action_runner
+    published = mocker.patch.object(action_runner, "publish_event", new_callable=AsyncMock)
+    api.login_answers = [httpx.Response(400, json={"error": "invalid_grant",
+                                                   "error_description": f"wrong password {PASSWORD}"})]
+    try:
+        await pull(integration)
+    except IntegrationAuthError as e:
+        await action_runner._handle_error(e, integration_id=str(integration.id), action_id="pull_observations",
+                                          classify_heuristics=True)
+    events = [call.kwargs["event"].json() for mock in (activity, published) for call in mock.call_args_list]
+    assert events and not [event for event in events if PASSWORD in event]
