@@ -1002,3 +1002,9 @@ async def test_a_refused_login_leaks_no_password_to_a_failure_event(api, state, 
                                           classify_heuristics=True)
     events = [call.kwargs["event"].json() for mock in (activity, published) for call in mock.call_args_list]
     assert events and not [event for event in events if PASSWORD in event]
+
+
+def test_type_description_defaults_to_the_portal_text():
+    from app import settings
+
+    assert settings.INTEGRATION_TYPE_DESCRIPTION == "Vehicle movements from Bidtrack fleet tracking."
