@@ -68,7 +68,8 @@ At most three warnings a run, each at most once a day. The run's result always c
 - The draft Test Connection checks the Connection URL against the runner's private-address policy only when
   `EPHEMERAL_BASE_URL_BLOCK_PRIVATE_ADDRESSES` is on in the deployment. Saved connections aren't checked, as the
   runner doesn't check their `base_url` either.
-- The access token is saved unencrypted in Redis, for up to 24 h.
+- The access token is saved unencrypted in Redis with no expiry (`set_state` sets no TTL). It is used for at most
+  24 h, but stays stored until the next login replaces it, and a changed URL or username leaves the old key behind.
 - Cursors of vehicles Bidtrack no longer lists are never removed (a few bytes each).
 - Positions held back are sent last, so on an account whose runs keep reaching the send deadline they can wait several
   runs. Nothing is lost: their cursors stay until Gundi answers.
